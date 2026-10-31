@@ -1,9 +1,13 @@
 # GradLint
 
-[![CI](https://github.com/marcotag93/GradLint/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/marcotag93/GradLint/actions/workflows/ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/gradlint.svg?cacheSeconds=3600)](https://pypi.org/project/gradlint/)
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.20847595.svg)](https://doi.org/10.5281/zenodo.20847595)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<p align="center">
+  <a href="https://doi.org/10.1016/j.jneumeth.2026.110942"><img src="https://img.shields.io/badge/Paper_DOI-10.1016%2Fj.jneumeth.2026.110942-B31B1B" alt="Journal of Neuroscience Methods paper DOI"></a>
+  <a href="https://doi.org/10.5281/zenodo.20847595"><img src="https://img.shields.io/badge/Zenodo_DOI-10.5281%2Fzenodo.20847595-1682D4" alt="Zenodo software archive DOI"></a>
+  <a href="https://github.com/marcotag93/GradLint/releases/latest"><img src="https://img.shields.io/github/v/release/marcotag93/GradLint" alt="Latest release"></a>
+  <a href="https://github.com/marcotag93/GradLint/actions/workflows/ci.yml"><img src="https://github.com/marcotag93/GradLint/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://pypi.org/project/gradlint/"><img src="https://img.shields.io/pypi/v/gradlint.svg?cacheSeconds=3600" alt="PyPI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+</p>
 
 Fast, standalone **gradient-scheme quality control**, **b-vector flip / axis-permutation
 detection**, and **auto-repair** for diffusion MRI.
