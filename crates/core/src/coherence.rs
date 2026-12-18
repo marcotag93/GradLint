@@ -8,7 +8,21 @@
 
 use rayon::prelude::*;
 
+use crate::error::{Error, Result};
 use crate::gradient::norm;
+
+pub(crate) fn check_grid(shape: [usize; 3], v1: &[[f64; 3]], mask: &[bool]) -> Result<()> {
+    if shape.into_iter().try_fold(1usize, usize::checked_mul) != Some(v1.len()) {
+        return Err(Error::Fit("eigenvector field does not match grid".into()));
+    }
+    if mask.len() != v1.len() {
+        return Err(Error::MaskShapeMismatch {
+            mask: mask.len(),
+            expected: v1.len(),
+        });
+    }
+    Ok(())
+}
 
 /// Smallest vector norm treated as a usable direction.
 const MIN_NORM: f64 = 1e-9;
@@ -18,6 +32,17 @@ const MIN_NORM: f64 = 1e-9;
 pub struct CoherenceConfig {
     /// Step length along `v1`, in voxels.
     pub step: f64,
+}
+
+impl CoherenceConfig {
+    pub(crate) fn validate(self) -> Result<()> {
+        if !self.step.is_finite() || self.step <= 0.0 {
+            return Err(Error::InvalidParameter(
+                "step must be finite and positive".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for CoherenceConfig {
@@ -33,45 +58,59 @@ impl Default for CoherenceConfig {
 /// `|v1(x) · v1(neighbor)|` by the fixed pair count `2 × usable voxels`, so it
 /// lies in `[0, 1]` and the same denominator is shared by all 48 candidates —
 /// a wrong orientation that steps off the anatomy is penalized, not hidden.
-#[must_use]
 pub fn coherence_index(
     shape: [usize; 3],
     v1: &[[f64; 3]],
     mask: &[bool],
     config: CoherenceConfig,
-) -> (f64, usize) {
-    let nvox = shape.iter().product();
-    coherence_sum(
+) -> Result<(f64, usize)> {
+    config.validate()?;
+    check_grid(shape, v1, mask)?;
+    let nvox = v1.len();
+    Ok(coherence_sum(
         shape,
         v1,
         mask,
-        config,
-        (0..nvox).into_par_iter().filter(|&lin| mask[lin]),
-    )
+        [config.step; 3],
+        (0..nvox)
+            .into_par_iter()
+            .map(|lin| mask[lin].then_some(lin)),
+    ))
 }
 
 pub(crate) fn coherence_index_masked(
     shape: [usize; 3],
     v1: &[[f64; 3]],
     mask: &[bool],
-    config: CoherenceConfig,
+    steps: [f64; 3],
     indices: &[usize],
 ) -> (f64, usize) {
-    coherence_sum(shape, v1, mask, config, indices.par_iter().copied())
+    coherence_sum(
+        shape,
+        v1,
+        mask,
+        steps,
+        indices.par_iter().copied().map(Some),
+    )
 }
 
 fn coherence_sum(
     shape: [usize; 3],
     v1: &[[f64; 3]],
     mask: &[bool],
-    config: CoherenceConfig,
-    indices: impl ParallelIterator<Item = usize>,
+    steps: [f64; 3],
+    indices: impl IndexedParallelIterator<Item = Option<usize>>,
 ) -> (f64, usize) {
     let (ny, nz) = (shape[1], shape[2]);
-    let (sum, valid, pairs) = indices
-        .map(|lin| {
+    let add = |a: (f64, usize, usize), b: (f64, usize, usize)| (a.0 + b.0, a.1 + b.1, a.2 + b.2);
+    let partials: Vec<_> = indices
+        .map(|index| {
+            let Some(lin) = index else {
+                return (0.0, 0, 0);
+            };
             let v = v1[lin];
-            if norm(v) < MIN_NORM {
+            let vn = norm(v);
+            if !vn.is_finite() || vn < MIN_NORM {
                 return (0.0, 0usize, 0usize);
             }
             let z = lin % nz;
@@ -79,11 +118,12 @@ fn coherence_sum(
             let x = lin / (nz * ny);
             let mut s = 0.0;
             let mut c = 0usize;
-            for sign in [config.step, -config.step] {
+            let delta = [steps[0] * v[0], steps[1] * v[1], steps[2] * v[2]];
+            for sign in [1.0, -1.0] {
                 let pos = [
-                    x as f64 + sign * v[0],
-                    y as f64 + sign * v[1],
-                    z as f64 + sign * v[2],
+                    x as f64 + sign * delta[0],
+                    y as f64 + sign * delta[1],
+                    z as f64 + sign * delta[2],
                 ];
                 if let Some(n) = sample(shape, v1, mask, pos, v) {
                     s += dot(v, n).abs();
@@ -92,7 +132,9 @@ fn coherence_sum(
             }
             (s, c, 2usize)
         })
-        .reduce(|| (0.0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+        .fold_chunks(256, || (0.0, 0, 0), add)
+        .collect();
+    let (sum, valid, pairs) = partials.into_iter().fold((0.0, 0, 0), add);
 
     if pairs == 0 {
         (0.0, 0)
@@ -140,7 +182,8 @@ fn sample(
                     continue;
                 }
                 let c = v1[lin];
-                if norm(c) < MIN_NORM {
+                let cn = norm(c);
+                if !cn.is_finite() || cn < MIN_NORM {
                     continue;
                 }
                 let s = if dot(c, reference) < 0.0 { -1.0 } else { 1.0 };
@@ -201,9 +244,9 @@ mod tests {
     fn identity_beats_permutation_on_tube() {
         let (shape, v1, mask) = tube_field(25, [1.0, 2.0, 0.0], 0.9);
         let cfg = CoherenceConfig { step: 2.0 };
-        let (idn, n_id) = coherence_index(shape, &v1, &mask, cfg);
+        let (idn, n_id) = coherence_index(shape, &v1, &mask, cfg).unwrap();
         let swapped: Vec<[f64; 3]> = v1.iter().map(|&[a, b, c]| [b, a, c]).collect();
-        let (perm, _) = coherence_index(shape, &swapped, &mask, cfg);
+        let (perm, _) = coherence_index(shape, &swapped, &mask, cfg).unwrap();
         assert!(n_id > 0);
         assert!(idn > perm + 0.05, "identity={idn} permuted={perm}");
     }
@@ -212,9 +255,9 @@ mod tests {
     fn identity_beats_single_axis_flip() {
         let (shape, v1, mask) = tube_field(25, [1.0, 2.0, 0.0], 0.9);
         let cfg = CoherenceConfig { step: 2.0 };
-        let (idn, _) = coherence_index(shape, &v1, &mask, cfg);
+        let (idn, _) = coherence_index(shape, &v1, &mask, cfg).unwrap();
         let flipped: Vec<[f64; 3]> = v1.iter().map(|&[a, b, c]| [-a, b, c]).collect();
-        let (flip, _) = coherence_index(shape, &flipped, &mask, cfg);
+        let (flip, _) = coherence_index(shape, &flipped, &mask, cfg).unwrap();
         assert!(idn > flip + 0.05, "identity={idn} flip_x={flip}");
     }
 
@@ -224,7 +267,7 @@ mod tests {
         let v1 = vec![[1.0, 0.0, 0.0]; 64];
         let mask = vec![false; 64];
         assert_eq!(
-            coherence_index(shape, &v1, &mask, CoherenceConfig::default()),
+            coherence_index(shape, &v1, &mask, CoherenceConfig::default()).unwrap(),
             (0.0, 0)
         );
     }

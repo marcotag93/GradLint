@@ -4,9 +4,9 @@
 //! issue promotes PASS to WARN only. It never downgrades a more severe verdict
 //! and never touches the flip decision.
 
-use crate::angular::{ShellAngular, DTI_MIN_DIRECTIONS, DTI_RECOMMENDED_DIRECTIONS};
+use crate::angular::{Sampling, ShellAngular, DTI_MIN_DIRECTIONS, DTI_RECOMMENDED_DIRECTIONS};
 use crate::error::{Error, Result};
-use crate::report::{Report, Status};
+use crate::report::{Check, Report, Status};
 
 /// DTI design-matrix condition number above which a shell is noted as elevated.
 const CONDITION_NOTE: f64 = 10.0;
@@ -18,7 +18,7 @@ const DRIFT_NOTE: f64 = 0.05;
 const DRIFT_SEVERE: f64 = 0.10;
 /// Fraction of non-b0 directions deviating from unit norm above which the scheme
 /// is flagged as likely amplitude-encoded (majority).
-const AMPLITUDE_ENCODING_FRACTION: f64 = 0.5;
+pub(crate) const AMPLITUDE_ENCODING_FRACTION: f64 = 0.5;
 /// Default unit-norm tolerance for the amplitude-encoding check.
 pub const DEFAULT_NORM_TOLERANCE: f64 = 0.05;
 
@@ -31,28 +31,59 @@ struct Finding {
 /// severe issue. The amplitude-encoding check is stricter: it raises WARN by
 /// default, becomes a hard error under `strict`, and otherwise leaves the report
 /// unchanged when no metric breaches a threshold.
-pub fn apply(report: Report, strict: bool) -> Result<Report> {
+pub fn apply(mut report: Report, strict: bool) -> Result<Report> {
     let findings = collect(&report);
+    let gated = strict && findings.iter().any(|f| f.severe);
+    if let Some(checks) = &mut report.checks {
+        checks.scheme = Check::Executed(if gated { Status::Warn } else { Status::Pass });
+    }
     let report = if findings.is_empty() {
         report
     } else {
-        let severe = findings.iter().any(|f| f.severe);
         let mut report = findings
             .into_iter()
             .fold(report, |r, f| r.with_note(f.note));
-        if strict && severe && report.status == Status::Pass {
+        if gated && report.status == Status::Pass {
             report = report
                 .with_note("strict: severe scheme-quality issue(s) promoted status PASS → WARN")
                 .with_status(Status::Warn);
         }
         report
     };
-    amplitude_gate(report, strict)
+    let mut report = amplitude_gate(report, strict)?;
+    add_sampling_notes(&mut report);
+    Ok(report)
+}
+
+fn add_sampling_notes(report: &mut Report) {
+    if let Some(angular) = &report.angular {
+        for shell in &angular.shells {
+            if let Some(sampling) = shell.sampling {
+                let balance = match sampling {
+                    Sampling::FullSphere => "balanced (full-sphere pattern)",
+                    Sampling::HalfSphere => "one-sided (half-sphere pattern)",
+                    Sampling::Imbalanced => "imbalanced",
+                };
+                report.notes.push(format!(
+                    "shell b={:.0}: signed directions look {balance}. Check the acquisition scheme for eddy.",
+                    shell.nominal_b
+                ));
+            }
+            if let Some(l_max) = shell.l_max {
+                if shell.meets_csd_minimum && (shell.nominal_b < 1500.0 || l_max < 8) {
+                    report.notes.push(format!(
+                        "shell b={:.0}: review CSD support (l_max={l_max}). Screening targets b >= 1500 and l_max=8.",
+                        shell.nominal_b
+                    ));
+                }
+            }
+        }
+    }
 }
 
 /// Amplitude-encoded bvecs silently corrupt downstream tensors, so this check
-/// gates by default (PASS → WARN) and hard-errors under `strict`.
-fn amplitude_gate(report: Report, strict: bool) -> Result<Report> {
+/// gates by default (WARN, withholding orientation repair) and hard-errors under `strict`.
+fn amplitude_gate(mut report: Report, strict: bool) -> Result<Report> {
     let Some(ns) = report.norm_stats else {
         return Ok(report);
     };
@@ -72,12 +103,13 @@ fn amplitude_gate(report: Report, strict: bool) -> Result<Report> {
     if strict {
         return Err(Error::AmplitudeEncoded(detail));
     }
-    let report = report.with_note(detail);
-    Ok(if report.status == Status::Pass {
-        report.with_status(Status::Warn)
-    } else {
-        report
-    })
+    if let Some(checks) = &mut report.checks {
+        checks.scheme = Check::Executed(Status::Warn);
+    }
+    if let Some(flip) = &mut report.flip {
+        flip.evidence.amplitude_blocked = true;
+    }
+    Ok(report.with_note(detail).with_status(Status::Warn))
 }
 
 fn collect(report: &Report) -> Vec<Finding> {
@@ -193,6 +225,11 @@ mod tests {
             meets_dti_recommended: count >= DTI_RECOMMENDED_DIRECTIONS,
             meets_csd_minimum: count >= 45,
             duplicates: Vec::new(),
+            mean_resultant_length: None,
+            sampling: None,
+            unique_directions: None,
+            l_max: None,
+            sh_condition_number: None,
         }
     }
 

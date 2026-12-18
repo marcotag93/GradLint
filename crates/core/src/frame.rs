@@ -10,9 +10,6 @@ use crate::volume::VolumeInfo;
 /// Identity map: the no-op frame correction.
 pub const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
-/// Smallest column norm treated as a usable affine axis.
-const MIN_NORM: f64 = 1e-9;
-
 /// Coordinate frame a gradient table is expressed in, as read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GradientFrame {
@@ -65,17 +62,12 @@ pub fn default_step(info: &VolumeInfo) -> f64 {
 
 /// Transpose of the affine's normalized rotation: world direction → voxel frame.
 ///
-/// Assumes the affine's spatial columns are orthogonal (no shear): each column is
-/// normalized independently and the transpose is used as the inverse rotation.
-/// This holds for real DWI affines; a sheared affine would be slightly off.
+/// Header validation rejects non-orthogonal axes before this conversion.
 fn world_to_voxel(info: &VolumeInfo) -> [[f64; 3]; 3] {
     let a = &info.affine;
     let mut col_norm = [0.0f64; 3];
     for (j, norm) in col_norm.iter_mut().enumerate() {
         *norm = (a[0][j] * a[0][j] + a[1][j] * a[1][j] + a[2][j] * a[2][j]).sqrt();
-    }
-    if col_norm.iter().any(|&n| n < MIN_NORM) {
-        return IDENTITY;
     }
     // R[i][j] = a[i][j] / |col j| is the voxel→world rotation; return Rᵀ.
     let mut rt = [[0.0; 3]; 3];
@@ -107,6 +99,7 @@ pub struct FrameMaps {
     /// FSL and world interpretations of this image diverge (see
     /// [`frames_divergent`]).
     pub divergent: bool,
+    pub handedness_conflict: bool,
 }
 
 impl FrameMaps {
@@ -119,6 +112,7 @@ impl FrameMaps {
             world_to_voxel: voxel_frame_map(GradientFrame::World, info),
             determinant_sign: info.spatial_determinant().signum(),
             divergent: frames_divergent(info),
+            handedness_conflict: info.handedness_conflict,
         }
     }
 
@@ -134,6 +128,9 @@ impl FrameMaps {
     /// Identity when the input is already FSL.
     #[must_use]
     pub fn to_fsl(&self) -> [[f64; 3]; 3] {
+        if self.input == GradientFrame::Fsl {
+            return IDENTITY;
+        }
         matmul3(&self.fsl_to_voxel, &self.input_to_voxel())
     }
 
@@ -141,6 +138,9 @@ impl FrameMaps {
     /// Identity when the input is already MRtrix `.b`.
     #[must_use]
     pub fn to_world(&self) -> [[f64; 3]; 3] {
+        if self.input == GradientFrame::World {
+            return IDENTITY;
+        }
         matmul3(&self.rotation(), &self.input_to_voxel())
     }
 
@@ -223,6 +223,8 @@ mod tests {
             voxel_sizes: voxel,
             affine,
             num_volumes: 1,
+            source: crate::volume::AffineSource::Sform,
+            handedness_conflict: false,
         }
     }
 

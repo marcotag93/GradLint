@@ -16,6 +16,7 @@ pub mod repair;
 pub mod report;
 pub mod scheme_qc;
 pub mod shell;
+pub mod signal;
 pub mod tensor;
 pub mod volume;
 

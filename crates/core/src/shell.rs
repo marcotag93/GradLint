@@ -14,6 +14,22 @@ pub struct ShellConfig {
     pub tolerance: f64,
 }
 
+impl ShellConfig {
+    pub(crate) fn validate(self) -> crate::Result<()> {
+        for (name, value) in [
+            ("b0-threshold", self.b0_threshold),
+            ("tolerance", self.tolerance),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(crate::Error::InvalidParameter(format!(
+                    "{name} must be finite and non-negative"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Default for ShellConfig {
     fn default() -> Self {
         Self {
@@ -195,7 +211,12 @@ fn make_shell(bvals: &[f64], mut indices: Vec<usize>, is_b0: bool) -> Shell {
         min_b = min_b.min(b);
         max_b = max_b.max(b);
     }
-    let mean_b = sum / count as f64;
+    let mean_b = if sum.is_finite() {
+        sum / count as f64
+    } else {
+        let scaled = indices.iter().map(|&i| bvals[i] / max_b).sum::<f64>();
+        max_b * (scaled / count as f64)
+    };
     Shell {
         nominal_b: mean_b.round(),
         mean_b,

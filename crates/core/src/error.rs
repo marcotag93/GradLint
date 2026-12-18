@@ -29,6 +29,9 @@ pub enum Error {
     #[error("{0}")]
     InvalidRepairRequest(String),
 
+    #[error("{0}")]
+    InvalidParameter(String),
+
     #[error("threads must be a positive integer")]
     InvalidThreads,
 
@@ -37,6 +40,9 @@ pub enum Error {
 
     #[error("DTI fit failed: {0}")]
     Fit(String),
+
+    #[error("DTI fit failed: design rank {rank}/7, tensor and intercept are not identifiable")]
+    DesignRank { rank: usize },
 
     #[error("no usable non-b0 shell for flip detection")]
     NoUsableShell,

@@ -6,26 +6,38 @@ use std::path::Path;
 use crate::error::{Error, Result};
 use crate::gradient::GradientTable;
 
-/// Read an MRtrix `.b` table (`x y z b` per row; `#` lines are comments).
+/// Read an MRtrix `.b` table (`x y z b` per row; `#` starts a comment).
 pub fn read(path: impl AsRef<Path>) -> Result<GradientTable> {
     let path = path.as_ref();
-    let text = fs::read_to_string(path)?;
+    parse(path, &fs::read_to_string(path)?)
+}
+
+pub(super) fn parse(path: &Path, text: &str) -> Result<GradientTable> {
     let mut directions = Vec::new();
     let mut bvals = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    for (i, line) in text.lines().enumerate() {
+        let line = line.split_once('#').map_or(line, |(data, _)| data).trim();
+        if line.is_empty() {
             continue;
         }
-        let row = parse_row(line, path)?;
+        let row = parse_row(line, path, i + 1)?;
         directions.push([row[0], row[1], row[2]]);
         bvals.push(row[3]);
     }
-    GradientTable::new(directions, bvals)
+    let name = path.to_string_lossy();
+    GradientTable::from_source(directions, bvals, &name, &name)
 }
 
 /// Write an MRtrix `.b` gradient table.
 pub fn write(path: impl AsRef<Path>, table: &GradientTable) -> Result<()> {
+    use super::output::{Plan, Policy};
+    let mut plan = Plan::default();
+    plan.add(path.as_ref(), encode(table), Policy::Refresh);
+    plan.commit()?;
+    Ok(())
+}
+
+pub(crate) fn encode(table: &GradientTable) -> Vec<u8> {
     let mut out = String::new();
     for (d, b) in table.directions.iter().zip(&table.bvals) {
         out.push_str(&format!(
@@ -36,25 +48,25 @@ pub fn write(path: impl AsRef<Path>, table: &GradientTable) -> Result<()> {
             b
         ));
     }
-    fs::write(path, out)?;
-    Ok(())
+    out.into_bytes()
 }
 
-fn parse_row(line: &str, path: &Path) -> Result<[f64; 4]> {
+fn parse_row(line: &str, path: &Path, row: usize) -> Result<[f64; 4]> {
     let nums: Vec<f64> = line
         .split_whitespace()
-        .take(4)
-        .map(|tok| {
+        .take(5)
+        .enumerate()
+        .map(|(i, tok)| {
             tok.parse::<f64>().map_err(|_| Error::Parse {
                 path: path.display().to_string(),
-                reason: format!("invalid number: {tok:?}"),
+                reason: format!("line {row}, column {}: invalid number {tok:?}", i + 1),
             })
         })
         .collect::<Result<_>>()?;
-    if nums.len() < 4 {
+    if nums.len() != 4 {
         return Err(Error::Parse {
             path: path.display().to_string(),
-            reason: format!("expected 4 values per row, found {}", nums.len()),
+            reason: format!("line {row}: expected 4 values per row"),
         });
     }
     Ok([nums[0], nums[1], nums[2], nums[3]])

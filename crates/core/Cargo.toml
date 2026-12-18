@@ -11,21 +11,21 @@ homepage.workspace = true
 documentation.workspace = true
 
 [dependencies]
+flate2 = "1"
 ndarray.workspace = true
 nalgebra.workspace = true
 nifti = { workspace = true, features = ["ndarray_volumes"] }
 rayon.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 sha2.workspace = true
 time.workspace = true
+tempfile = "3"
+same-file = "1"
 libdeflater = { version = "1", optional = true }
 
 [features]
 # Opt-in faster gzip inflate of .nii.gz via libdeflate (C dep). Off by default:
 # the default build stays pure-Rust and byte-identical.
 libdeflate = ["dep:libdeflater"]
-
-[dev-dependencies]
-tempfile = "3"

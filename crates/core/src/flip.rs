@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use ndarray::ArrayD;
+use crate::volume::Dwi;
 use serde::{Deserialize, Serialize};
 
 use crate::candidate::all_candidates;
@@ -24,11 +24,32 @@ pub struct FlipConfig {
     pub shell: ShellConfig,
     pub fit: FitConfig,
     pub coherence: CoherenceConfig,
+    /// Experimental physical displacement multipliers in voxel coordinates.
+    pub step_axes: Option<[f64; 3]>,
     /// Relative coherence margin (best over runner-up) required to FLAG a repair.
     pub margin_threshold: f64,
     /// Gradient-frame → voxel-index map applied to `v1` before the coherence
     /// index (see [`crate::frame`]); identity leaves orientation untouched.
     pub frame_map: [[f64; 3]; 3],
+}
+
+impl FlipConfig {
+    pub(crate) fn validate(self) -> Result<()> {
+        self.shell.validate()?;
+        self.coherence.validate()?;
+        if let Some(steps) = self.step_axes {
+            for step in steps {
+                CoherenceConfig { step }.validate()?;
+            }
+        }
+        if !self.margin_threshold.is_finite()
+            || self.margin_threshold <= 0.0
+            || self.margin_threshold > 1.0
+        {
+            return Err(Error::InvalidMarginThreshold(self.margin_threshold));
+        }
+        Ok(())
+    }
 }
 
 impl Default for FlipConfig {
@@ -37,6 +58,7 @@ impl Default for FlipConfig {
             shell: ShellConfig::default(),
             fit: FitConfig::default(),
             coherence: CoherenceConfig::default(),
+            step_axes: None,
             margin_threshold: 0.02,
             frame_map: IDENTITY,
         }
@@ -65,11 +87,24 @@ pub struct CandidateScore {
     pub n_samples: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Evidence {
+    pub n_usable: usize,
+    pub n_nonfinite: usize,
+    pub inconclusive: bool,
+    #[serde(default)]
+    pub handedness_conflict: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub amplitude_blocked: bool,
+}
+
 /// Full flip-detection result, emitted to JSON.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlipResult {
     pub working_b: f64,
     pub n_wm_voxels: usize,
+    #[serde(default)]
+    pub evidence: Evidence,
     /// Mean FA over the coherence mask; low values flag a whole-brain-like mask
     /// that weakens flip-detection sensitivity. Defaults to `0` for older reports.
     #[serde(default)]
@@ -111,13 +146,23 @@ pub fn select_working_shell(table: &GradientTable, config: ShellConfig) -> Optio
 /// `frame_map` is applied to the candidate orientation before scoring, so the
 /// reported candidate matrix stays in the user's gradient frame while coherence
 /// is measured in the image voxel-index frame.
-#[must_use]
 pub fn rank_candidates(
     field: &TensorField,
     mask: &[bool],
     config: CoherenceConfig,
     frame_map: &[[f64; 3]; 3],
-) -> Vec<CandidateScore> {
+) -> Result<Vec<CandidateScore>> {
+    config.validate()?;
+    rank_with_steps(field, mask, [config.step; 3], frame_map)
+}
+
+fn rank_with_steps(
+    field: &TensorField,
+    mask: &[bool],
+    steps: [f64; 3],
+    frame_map: &[[f64; 3]; 3],
+) -> Result<Vec<CandidateScore>> {
+    crate::coherence::check_grid(field.shape, &field.v1, mask)?;
     let indices: Vec<usize> = mask
         .iter()
         .enumerate()
@@ -141,7 +186,7 @@ pub fn rank_candidates(
                     apply_matrix(&combined, v)
                 };
             }
-            coherence_index_masked(field.shape, &transformed, mask, config, &indices)
+            coherence_index_masked(field.shape, &transformed, mask, steps, &indices)
         };
         scores.push(CandidateScore {
             label: c.label,
@@ -152,7 +197,7 @@ pub fn rank_candidates(
         });
     }
     scores.sort_by(|a, b| b.coherence.total_cmp(&a.coherence));
-    scores
+    Ok(scores)
 }
 
 /// Classify a ranking into PASS / WARN / FLAG and the margins behind it.
@@ -160,7 +205,7 @@ pub fn rank_candidates(
 /// A candidate `C` and its antipode `-C` are the same diffusion convention
 /// (`g ≡ -g`), so they tie under the absolute-dot coherence index. The runner-up
 /// therefore skips the best candidate's antipodal twin, and a best of `±I` is
-/// treated as the identity convention (PASS).
+/// treated as identity, unless a distinct class ties or all scores are zero.
 #[must_use]
 pub fn decide(ranking: &[CandidateScore], margin_threshold: f64) -> (Decision, f64, f64) {
     let Some(best) = ranking.first() else {
@@ -175,7 +220,9 @@ pub fn decide(ranking: &[CandidateScore], margin_threshold: f64) -> (Decision, f
     } else {
         0.0
     };
-    let decision = if represents_identity(best) {
+    let decision = if inconclusive(ranking) {
+        Decision::Warn
+    } else if represents_identity(best) {
         Decision::Pass
     } else if relative >= margin_threshold {
         Decision::Flag
@@ -183,6 +230,16 @@ pub fn decide(ranking: &[CandidateScore], margin_threshold: f64) -> (Decision, f
         Decision::Warn
     };
     (decision, margin, relative)
+}
+
+fn inconclusive(ranking: &[CandidateScore]) -> bool {
+    ranking.first().is_some_and(|best| {
+        best.coherence == 0.0
+            || runner_up(ranking).is_some_and(|other| {
+                !antipodal_or_equal(&best.matrix, &other.matrix)
+                    && (best.coherence - other.coherence).abs() <= 1e-12 * best.coherence
+            })
+    })
 }
 
 /// The highest-ranked candidate that is neither the best one nor its antipodal
@@ -216,18 +273,18 @@ fn antipodal_or_equal(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> bool {
 /// flattened WM/brain mask in the same row-major voxel order as the fit grid;
 /// otherwise an FA-threshold WM proxy is derived from the identity-table fit.
 pub fn detect_flip(
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     table: &GradientTable,
     mask: Option<&[bool]>,
     config: FlipConfig,
 ) -> Result<FlipResult> {
-    let shell = select_working_shell(table, config.shell).ok_or(Error::NoUsableShell)?;
+    let shell = validated_working_shell(table, config)?;
     detect_flip_on_shell(data, table, mask, &shell, config)
 }
 
 /// Run flip detection on an explicit working shell (skips shell auto-selection).
 pub fn detect_flip_on_shell(
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     table: &GradientTable,
     mask: Option<&[bool]>,
     shell: &Shell,
@@ -254,35 +311,40 @@ pub struct GlyphData {
 
 /// [`detect_flip`] instrumented with a fit-vs-coherence timing split.
 pub fn detect_flip_timed(
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     table: &GradientTable,
     mask: Option<&[bool]>,
     config: FlipConfig,
 ) -> Result<(FlipResult, DetectTimings)> {
-    let shell = select_working_shell(table, config.shell).ok_or(Error::NoUsableShell)?;
+    let shell = validated_working_shell(table, config)?;
     detect_flip_on_shell_timed(data, table, mask, &shell, config)
 }
 
 pub fn detect_flip_with_glyphs(
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     table: &GradientTable,
     mask: Option<&[bool]>,
     config: FlipConfig,
 ) -> Result<(FlipResult, GlyphData)> {
-    let shell = select_working_shell(table, config.shell).ok_or(Error::NoUsableShell)?;
+    let shell = validated_working_shell(table, config)?;
     detect_flip_on_shell_with_glyphs(data, table, mask, &shell, config)
 }
 
 pub fn detect_flip_on_shell_with_glyphs(
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     table: &GradientTable,
     mask: Option<&[bool]>,
     shell: &Shell,
     config: FlipConfig,
 ) -> Result<(FlipResult, GlyphData)> {
-    let (field, wm, n_wm, mask_mean_fa) = fit_and_mask(data, table, mask, shell, config)?;
-    let ranking = rank_candidates(&field, &wm, config.coherence, &config.frame_map);
-    let result = assemble_result(shell, n_wm, mask_mean_fa, ranking, config.margin_threshold);
+    let (field, wm, stats) = fit_and_mask(data, table, mask, shell, config)?;
+    let ranking = rank_with_steps(
+        &field,
+        &wm,
+        config.step_axes.unwrap_or([config.coherence.step; 3]),
+        &config.frame_map,
+    )?;
+    let result = assemble_result(shell, stats, ranking, config.margin_threshold)?;
     Ok((
         result,
         GlyphData {
@@ -294,29 +356,44 @@ pub fn detect_flip_on_shell_with_glyphs(
 }
 
 pub fn detect_flip_timed_with_glyphs(
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     table: &GradientTable,
     mask: Option<&[bool]>,
     config: FlipConfig,
 ) -> Result<(FlipResult, DetectTimings, GlyphData)> {
-    let shell = select_working_shell(table, config.shell).ok_or(Error::NoUsableShell)?;
+    let shell = validated_working_shell(table, config)?;
     detect_flip_on_shell_timed_with_glyphs(data, table, mask, &shell, config)
 }
 
+fn validated_working_shell(table: &GradientTable, config: FlipConfig) -> Result<Shell> {
+    config.validate()?;
+    table.validate(
+        "gradient table",
+        "gradient table",
+        Some(config.shell.b0_threshold),
+    )?;
+    select_working_shell(table, config.shell).ok_or(Error::NoUsableShell)
+}
+
 pub fn detect_flip_on_shell_timed_with_glyphs(
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     table: &GradientTable,
     mask: Option<&[bool]>,
     shell: &Shell,
     config: FlipConfig,
 ) -> Result<(FlipResult, DetectTimings, GlyphData)> {
     let t0 = Instant::now();
-    let (field, wm, n_wm, mask_mean_fa) = fit_and_mask(data, table, mask, shell, config)?;
+    let (field, wm, stats) = fit_and_mask(data, table, mask, shell, config)?;
     let fit = t0.elapsed();
     let t1 = Instant::now();
-    let ranking = rank_candidates(&field, &wm, config.coherence, &config.frame_map);
+    let ranking = rank_with_steps(
+        &field,
+        &wm,
+        config.step_axes.unwrap_or([config.coherence.step; 3]),
+        &config.frame_map,
+    )?;
     let coherence = t1.elapsed();
-    let result = assemble_result(shell, n_wm, mask_mean_fa, ranking, config.margin_threshold);
+    let result = assemble_result(shell, stats, ranking, config.margin_threshold)?;
     Ok((
         result,
         DetectTimings { fit, coherence },
@@ -330,7 +407,7 @@ pub fn detect_flip_on_shell_timed_with_glyphs(
 
 /// [`detect_flip_on_shell`] instrumented with a fit-vs-coherence timing split.
 pub fn detect_flip_on_shell_timed(
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     table: &GradientTable,
     mask: Option<&[bool]>,
     shell: &Shell,
@@ -340,26 +417,53 @@ pub fn detect_flip_on_shell_timed(
         .map(|(result, timings, _)| (result, timings))
 }
 
+struct MaskStats {
+    selected: usize,
+    usable: usize,
+    nonfinite: usize,
+    mean_fa: f64,
+}
+
 /// Fit the tensor once and resolve the WM mask (user-supplied or FA proxy).
 ///
 /// With no mask, the foreground-gated [`TensorField::wm_proxy`] is used, falling
 /// back to the plain FA proxy if the foreground cut leaves it empty. Also returns
 /// the mean FA over the chosen mask, used to flag a whole-brain-like mask.
 fn fit_and_mask(
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     table: &GradientTable,
     mask: Option<&[bool]>,
     shell: &Shell,
     config: FlipConfig,
-) -> Result<(TensorField, Vec<bool>, usize, f64)> {
-    if !config.margin_threshold.is_finite()
-        || config.margin_threshold <= 0.0
-        || config.margin_threshold > 1.0
-    {
-        return Err(Error::InvalidMarginThreshold(config.margin_threshold));
-    }
+) -> Result<(TensorField, Vec<bool>, MaskStats)> {
+    config.validate()?;
+    table.validate(
+        "gradient table",
+        "gradient table",
+        Some(config.shell.b0_threshold),
+    )?;
     let b0_indices = table.b0_indices(config.shell.b0_threshold);
-    let field = fit_dti(data, table, &b0_indices, &shell.indices, config.fit)?;
+    crate::volume::dwi_shape(data.array(), mask)?;
+    let field = fit_dti(data, table, &b0_indices, &shell.indices, config.fit).map_err(|error| {
+        let Error::DesignRank { rank } = error else {
+            return error;
+        };
+        let alternatives: Vec<_> = detect_shells(&table.bvals, config.shell)
+            .into_iter()
+            .filter(|s| !s.is_b0 && s.indices != shell.indices)
+            .filter(|s| crate::tensor::pseudoinverse(table, &b0_indices, &s.indices).is_ok())
+            .map(|s| format!("--shell {}", s.nominal_b))
+            .collect();
+        let hint = if alternatives.is_empty() {
+            "no full-rank alternative shell".to_string()
+        } else {
+            format!("full-rank alternatives: {}", alternatives.join(", "))
+        };
+        Error::Fit(format!(
+            "shell b={}: design rank {rank}/7, tensor and intercept are not identifiable ({hint})",
+            shell.nominal_b
+        ))
+    })?;
     let wm = match mask {
         Some(m) => m.to_vec(),
         None => {
@@ -371,39 +475,44 @@ fn fit_and_mask(
             }
         }
     };
-    let n_wm = wm.iter().filter(|&&keep| keep).count();
-    if n_wm == 0 {
-        return Err(Error::Fit("no WM voxels above the FA threshold".into()));
-    }
-    let mask_mean_fa = mean_in_mask_fa(&field, &wm);
-    Ok((field, wm, n_wm, mask_mean_fa))
-}
-
-/// Mean FA over the valid voxels of a mask (`0` when none are valid).
-fn mean_in_mask_fa(field: &TensorField, mask: &[bool]) -> f64 {
+    let mut selected = 0;
     let mut sum = 0.0;
     let mut n = 0usize;
-    for ((&keep, &fa), &ok) in mask.iter().zip(&field.fa).zip(&field.valid) {
+    for ((&keep, &fa), &ok) in wm.iter().zip(&field.fa).zip(&field.valid) {
+        selected += usize::from(keep);
         if keep && ok {
             sum += fa;
             n += 1;
         }
     }
-    if n > 0 {
-        sum / n as f64
-    } else {
-        0.0
+    if n == 0 {
+        return Err(Error::Fit(format!(
+            "no usable tensor fits in {selected} selected mask voxels ({} non-finite voxels in image)",
+            field.n_nonfinite
+        )));
     }
+    let stats = MaskStats {
+        selected,
+        usable: n,
+        nonfinite: field.n_nonfinite,
+        mean_fa: sum / n as f64,
+    };
+    Ok((field, wm, stats))
 }
 
 /// Build the final result from a candidate ranking and the working shell.
 fn assemble_result(
     shell: &Shell,
-    n_wm: usize,
-    mask_mean_fa: f64,
+    stats: MaskStats,
     ranking: Vec<CandidateScore>,
     margin_threshold: f64,
-) -> FlipResult {
+) -> Result<FlipResult> {
+    if !ranking.iter().any(|c| c.n_samples > 0) {
+        return Err(Error::Fit(format!(
+            "no valid coherence samples across candidates ({} usable fits in {} mask voxels)",
+            stats.usable, stats.selected
+        )));
+    }
     let (decision, margin, relative_margin) = decide(&ranking, margin_threshold);
     let identity_coherence = ranking
         .iter()
@@ -416,10 +525,17 @@ fn assemble_result(
         _ => (None, None),
     };
 
-    FlipResult {
+    Ok(FlipResult {
         working_b: shell.nominal_b,
-        n_wm_voxels: n_wm,
-        mask_mean_fa,
+        n_wm_voxels: stats.selected,
+        evidence: Evidence {
+            n_usable: stats.usable,
+            n_nonfinite: stats.nonfinite,
+            inconclusive: inconclusive(&ranking),
+            handedness_conflict: false,
+            amplitude_blocked: false,
+        },
+        mask_mean_fa: stats.mean_fa,
         ranking,
         best,
         runner_up,
@@ -431,7 +547,7 @@ fn assemble_result(
         decision,
         recommended_transform,
         recommended_label,
-    }
+    })
 }
 
 fn apply_matrix(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
@@ -482,7 +598,7 @@ mod tests {
                     })
                     .collect();
                 let (coherence, n_samples) =
-                    coherence_index(field.shape, &transformed, mask, config);
+                    coherence_index(field.shape, &transformed, mask, config).unwrap();
                 CandidateScore {
                     label: c.label.clone(),
                     matrix: c.matrix,
@@ -523,6 +639,7 @@ mod tests {
                 fa: vec![0.7; nvox],
                 s0: vec![1000.0; nvox],
                 valid: vec![true; nvox],
+                n_nonfinite: 0,
             },
             mask,
         )
@@ -582,7 +699,7 @@ mod tests {
                             for step in [1.0, 2.3, 20.0] {
                                 let config = CoherenceConfig { step };
                                 let expected = reference_ranking(&field, mask, config, frame);
-                                let actual = rank_candidates(&field, mask, config, frame);
+                                let actual = rank_candidates(&field, mask, config, frame).unwrap();
                                 assert_ranking_parity(&expected, &actual);
                             }
                         }
@@ -596,7 +713,7 @@ mod tests {
         let table = dwi_scheme();
         let data = crossing(17, &[[3.0, 1.0, 2.0], [1.0, -2.0, 3.0]], 1.2, &table);
         let shell = select_working_shell(&table, ShellConfig::default()).unwrap();
-        let (field, mask, _, _) =
+        let (field, mask, _) =
             fit_and_mask(&data, &table, None, &shell, FlipConfig::default()).unwrap();
         let config = CoherenceConfig { step: 2.0 };
         for candidate in all_candidates() {
@@ -609,7 +726,7 @@ mod tests {
                 ..field.clone()
             };
             let expected = reference_ranking(&corrupted, &mask, config, &IDENTITY);
-            let actual = rank_candidates(&corrupted, &mask, config, &IDENTITY);
+            let actual = rank_candidates(&corrupted, &mask, config, &IDENTITY).unwrap();
             assert_ranking_parity(&expected, &actual);
             assert!(
                 antipodal_or_equal(&compose(&actual[0].matrix, &candidate.matrix), &IDENTITY),
@@ -632,7 +749,7 @@ mod tests {
             let expected = reference_ranking(&field, &mask, config, &IDENTITY);
             assert_ranking_parity(
                 &expected,
-                &rank_candidates(&field, &mask, config, &IDENTITY),
+                &rank_candidates(&field, &mask, config, &IDENTITY).unwrap(),
             );
             for repeat in 0..3 {
                 let mut times = [0.0; 2];
@@ -641,7 +758,7 @@ mod tests {
                     let scores = if path == 0 {
                         reference_ranking(&field, &mask, config, &IDENTITY)
                     } else {
-                        rank_candidates(&field, &mask, config, &IDENTITY)
+                        rank_candidates(&field, &mask, config, &IDENTITY).unwrap()
                     };
                     times[path] = start.elapsed().as_secs_f64();
                     assert_ranking_parity(&expected, &scores);
@@ -788,7 +905,7 @@ mod tests {
         let table = dwi_scheme();
         let xflip = [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let voxel_table = crate::repair::apply_transform(&table, &xflip);
-        let data = tube_dwi(25, [1.0, 2.0, 0.0], 0.9, &voxel_table);
+        let data = crossing(21, &[[3.0, 1.0, 2.0], [1.0, -2.0, 3.0]], 1.5, &voxel_table);
         let config = FlipConfig {
             coherence: CoherenceConfig { step: 2.0 },
             frame_map: xflip,
@@ -810,7 +927,7 @@ mod tests {
         let table = dwi_scheme();
         let xflip = [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let voxel_table = crate::repair::apply_transform(&table, &xflip);
-        let data = tube_dwi(25, [1.0, 2.0, 0.0], 0.9, &voxel_table);
+        let data = crossing(21, &[[3.0, 1.0, 2.0], [1.0, -2.0, 3.0]], 1.5, &voxel_table);
         let config = FlipConfig {
             coherence: CoherenceConfig { step: 2.0 },
             ..FlipConfig::default()
@@ -981,5 +1098,23 @@ mod tests {
         let ranking = vec![score_m(neg_identity, 0.90), score_m(flip_x, 0.60)];
         let (decision, _, _) = decide(&ranking, 0.02);
         assert_eq!(decision, Decision::Pass);
+    }
+
+    #[test]
+    fn detect_flip_validates_config_before_shell_selection() {
+        let all_b0 = GradientTable::new(vec![[0.0, 0.0, 0.0]], vec![0.0]).unwrap();
+        let data = Array::zeros(IxDyn(&[1, 1, 1, 1]));
+        let mut config = FlipConfig::default();
+        config.shell.b0_threshold = f64::NAN;
+        assert!(matches!(
+            detect_flip(&data, &all_b0, None, config),
+            Err(Error::InvalidParameter(_))
+        ));
+        let mut bad_step = FlipConfig::default();
+        bad_step.coherence.step = 0.0;
+        assert!(matches!(
+            detect_flip(&data, &all_b0, None, bad_step),
+            Err(Error::InvalidParameter(_))
+        ));
     }
 }

@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand};
 
 use gradlint_core::flip::{CandidateScore, Decision, FlipResult};
+use gradlint_core::io::output::{Destinations, Plan};
 use gradlint_core::io::provenance::InputFile;
-use gradlint_core::io::{fsl, mrtrix};
-use gradlint_core::pipeline::{self, AuditOptions, RecomputeSpec};
+use gradlint_core::io::source::Source;
+use gradlint_core::pipeline::{self, AuditOptions, RecomputeRequest};
 use gradlint_core::report::{self, BvalRecoverySummary, RepairInfo, Report, Status};
 use gradlint_core::{DetectTimings, GradientTable, ReadTimings, ShellConfig, VolumeInfo};
 
@@ -66,26 +67,38 @@ struct GradientInput {
 #[derive(Args)]
 struct SchemeOpts {
     /// Relative b-value tolerance for shell clustering.
-    #[arg(long, default_value_t = 0.05)]
+    #[arg(long, default_value_t = 0.05, allow_negative_numbers = true)]
     tolerance: f64,
     /// b-values at or below this are treated as b0.
-    #[arg(long = "b0-threshold", default_value_t = 50.0)]
+    #[arg(
+        long = "b0-threshold",
+        default_value_t = 50.0,
+        allow_negative_numbers = true
+    )]
     b0_threshold: f64,
     /// Working-shell b-value for flip detection (auto-selected if omitted).
-    #[arg(long, value_name = "B")]
+    #[arg(long, value_name = "B", allow_negative_numbers = true)]
     shell: Option<f64>,
     /// Coherence step length in voxels (default scales ~4 mm with voxel size).
-    #[arg(long, value_name = "VOXELS")]
+    #[arg(long, value_name = "VOXELS", allow_negative_numbers = true)]
     step: Option<f64>,
     /// Relative margin required for a FLAG decision (0.02 = 2%).
-    #[arg(long = "margin-threshold", default_value_t = 0.02)]
+    #[arg(
+        long = "margin-threshold",
+        default_value_t = 0.02,
+        allow_negative_numbers = true
+    )]
     margin_threshold: f64,
     /// Promote severe scheme-quality issues (conditioning, direction count, b0
     /// drift) to WARN; scheme notes are emitted regardless.
     #[arg(long)]
     strict: bool,
     /// Unit-norm tolerance for amplitude-encoded bvec detection.
-    #[arg(long = "norm-tolerance", default_value_t = 0.05)]
+    #[arg(
+        long = "norm-tolerance",
+        default_value_t = 0.05,
+        allow_negative_numbers = true
+    )]
     norm_tolerance: f64,
 }
 
@@ -118,6 +131,9 @@ struct AuditArgs {
     /// BIDS dataset root: discover and audit every DWI, writing derivatives.
     #[arg(long, value_name = "DIR")]
     bids: Option<PathBuf>,
+    /// Also write dataset_summary.tsv.
+    #[arg(long, requires = "bids")]
+    tsv: bool,
     /// Print a stage-timing breakdown (decompress/convert/fit/coherence).
     #[arg(long)]
     profile: bool,
@@ -173,8 +189,15 @@ impl RepairOptions {
 struct RecomputeArgs {
     #[command(flatten)]
     input: GradientInput,
+    /// DWI NIfTI header used for cross-format frame conversion (header-only; payload is not read).
+    #[arg(long, value_name = "FILE")]
+    dwi: Option<PathBuf>,
     /// b-values at or below this are treated as b0.
-    #[arg(long = "b0-threshold", default_value_t = 50.0)]
+    #[arg(
+        long = "b0-threshold",
+        default_value_t = 50.0,
+        allow_negative_numbers = true
+    )]
     b0_threshold: f64,
     /// Corrected bvec output (default: alongside the input with a .recovered tag).
     #[arg(long = "out-bvec", value_name = "FILE")]
@@ -182,7 +205,7 @@ struct RecomputeArgs {
     /// Corrected bval output.
     #[arg(long = "out-bval", value_name = "FILE")]
     out_bval: Option<PathBuf>,
-    /// Also write a corrected MRtrix .b table here.
+    /// Corrected MRtrix .b output (requires --dwi when converting from FSL inputs).
     #[arg(long = "out-grad", value_name = "FILE")]
     out_grad: Option<PathBuf>,
     /// Write a provenance log here.
@@ -217,10 +240,22 @@ fn run() -> Result<i32, String> {
 }
 
 fn run_inspect(args: InspectArgs) -> Result<i32, String> {
-    let (table, inputs) = load_table(&args.input)?;
+    let source = args.input.source()?;
+    let (table, inputs) = source.read().map_err(|e| e.to_string())?;
     let report =
         pipeline::inspect(&table, inputs, options(&args.opts)).map_err(|e| e.to_string())?;
     finish(&report, args.report.as_deref())
+}
+
+impl AuditArgs {
+    fn destinations(&self) -> Destinations {
+        Destinations {
+            dwi: self.dwi.clone(),
+            mask: self.mask.clone(),
+            report: self.report.clone(),
+            ..Destinations::default()
+        }
+    }
 }
 
 fn run_audit(args: AuditArgs) -> Result<i32, String> {
@@ -232,57 +267,72 @@ fn run_audit(args: AuditArgs) -> Result<i32, String> {
         if args.profile {
             return Err("--profile is not supported with --bids".to_string());
         }
-        return bids::run(root, options(&args.opts), args.opts.step);
+        if args.input.bvec.is_some()
+            || args.input.bval.is_some()
+            || args.input.grad.is_some()
+            || args.dwi.is_some()
+            || args.mask.is_some()
+            || args.report.is_some()
+        {
+            return Err("--bids conflicts with single-run inputs and --report".into());
+        }
+        return bids::run(root, options(&args.opts), args.opts.step, args.tsv);
     }
-    let (table, inputs) = load_table(&args.input)?;
-    eprintln!("gradient table: {} volumes", table.len());
+    if args.mask.is_some() && args.dwi.is_none() {
+        return Err("--mask requires --dwi".into());
+    }
+    if args.profile && args.dwi.is_none() {
+        return Err("--profile requires --dwi".into());
+    }
+    let source = args.input.source()?;
+    let (table, inputs) = source.read().map_err(|e| e.to_string())?;
     let mut opts = options(&args.opts);
+    opts.validate_inputs(&table, &inputs)
+        .map_err(|e| e.to_string())?;
+    eprintln!("gradient table: {} volumes", table.len());
     if args.profile {
         let dwi = args.dwi.as_deref().ok_or("--profile requires --dwi")?;
-        return run_audit_profiled(dwi, &table, &args, inputs, opts);
+        return run_audit_profiled(dwi, &table, &args, inputs, opts, source);
     }
+    let mut destinations = args.destinations();
     let mut spec = None;
-    let data = match args.dwi.as_deref() {
+    let (data, info) = match args.dwi.as_deref() {
         Some(path) => {
-            let (volume, info) = read_dwi_with_progress(path)?;
-            pipeline::apply_geometry(
-                &mut opts,
-                &info,
-                gradlint_core::frame_for(args.input.grad.is_some()),
-                args.opts.step,
-            );
-            spec = request.resolve(gradlint_core::FrameMaps::resolve(
-                gradlint_core::frame_for(args.input.grad.is_some()),
-                &info,
-            ));
-            Some(volume)
+            let (volume, info) = read_dwi_with_progress(path, &table, opts)?;
+            destinations.apply_geometry(&mut opts, &info, source.frame(), args.opts.step);
+            spec = request.resolve(gradlint_core::FrameMaps::resolve(source.frame(), &info));
+            (Some(volume), Some(info))
         }
-        None => None,
+        None => (None, None),
     };
-    let mask = read_optional_mask(args.mask.as_deref())?;
-    let report = match data {
-        Some(volume) => {
-            announce_mask(args.mask.as_deref());
-            let hb = Heartbeat::start("detecting flip: one DTI fit + ranking all 48 conventions");
-            let outcome = pipeline::audit_requested(
-                &table,
-                Some(&volume),
-                mask.as_deref(),
-                inputs,
-                opts,
-                spec.as_ref(),
-            )
-            .map_err(|e| e.to_string())?;
-            hb.done();
-            for backup in &outcome.backups {
-                println!("backed up {}", backup.display());
-            }
-            outcome.report
-        }
-        None => pipeline::audit(&table, None, mask.as_deref(), inputs, opts)
-            .map_err(|e| e.to_string())?,
-    };
-    finish(&report, args.report.as_deref())
+    let mask = pipeline::read_optional_mask(args.mask.as_deref(), info.as_ref(), &mut opts)
+        .map_err(|e| e.to_string())?;
+    let heartbeat = data.as_ref().map(|_| {
+        announce_mask(args.mask.as_deref());
+        Heartbeat::start("detecting flip: one DTI fit + ranking all 48 conventions")
+    });
+    let outcome = pipeline::audit_requested_to(
+        &table,
+        data.as_ref().map(|d| d as &dyn gradlint_core::volume::Dwi),
+        mask.as_deref(),
+        inputs,
+        opts,
+        spec.as_ref(),
+        &destinations,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(hb) = heartbeat {
+        hb.done();
+    }
+    for backup in &outcome.backups {
+        println!("backed up {}", backup.display());
+    }
+    let report = outcome.report;
+    print_summary(&report);
+    if let Some(path) = &args.report {
+        println!("report: {}", path.display());
+    }
+    Ok(report.exit_code())
 }
 
 /// One instrumented audit: read with a decode/convert split, then audit with a
@@ -293,93 +343,61 @@ fn run_audit_profiled(
     args: &AuditArgs,
     inputs: Vec<InputFile>,
     mut opts: AuditOptions,
+    source: Source<'_>,
 ) -> Result<i32, String> {
     let total = Instant::now();
     eprintln!("DWI: {}", dwi.display());
     let hb = Heartbeat::start("reading DWI volume (instrumented read)");
-    let (data, info, read) =
-        gradlint_core::read_volume_with_info_timed(dwi).map_err(|e| e.to_string())?;
+    let (data, info, read) = pipeline::read_dwi(dwi, table, opts).map_err(|e| e.to_string())?;
     hb.done();
     eprintln!("  {}", describe_volume(&info));
-    pipeline::apply_geometry(
-        &mut opts,
-        &info,
-        gradlint_core::frame_for(args.input.grad.is_some()),
-        args.opts.step,
-    );
+    let mut destinations = args.destinations();
+    destinations.apply_geometry(&mut opts, &info, source.frame(), args.opts.step);
     announce_mask(args.mask.as_deref());
-    let mask = read_optional_mask(args.mask.as_deref())?;
+    let mask = pipeline::read_optional_mask(args.mask.as_deref(), Some(&info), &mut opts)
+        .map_err(|e| e.to_string())?;
     let hb = Heartbeat::start("detecting flip: one DTI fit + ranking all 48 conventions");
-    let (report, detect) = pipeline::audit_timed(table, &data, mask.as_deref(), inputs, opts)
+    let (mut report, detect) = pipeline::audit_timed(table, &data, mask.as_deref(), inputs, opts)
         .map_err(|e| e.to_string())?;
     hb.done();
     let total = total.elapsed();
 
+    if args.report.is_some() {
+        report.image = destinations.image.take();
+        destinations
+            .emit(&report, Plan::new(&report.inputs))
+            .map_err(|e| e.to_string())?;
+    }
     print_summary(&report);
     print_profile(&read, &detect, total);
     if let Some(path) = args.report.as_deref() {
-        report::write(path, &report).map_err(|e| e.to_string())?;
         println!("report: {}", path.display());
     }
     Ok(report.exit_code())
 }
 
 fn run_recompute(args: RecomputeArgs) -> Result<i32, String> {
-    let (table, inputs) = load_table(&args.input)?;
+    let source = args.input.source()?;
+    let dry_run = args.dry_run;
     let shell = ShellConfig {
         b0_threshold: args.b0_threshold,
         tolerance: 0.05,
     };
-    let spec = recompute_spec(&args)?;
-    let out = pipeline::recompute_bval(&table, inputs, shell, &spec).map_err(|e| e.to_string())?;
+    let request = RecomputeRequest {
+        out_bvec: args.out_bvec,
+        out_bval: args.out_bval,
+        out_grad: args.out_grad,
+        dwi: args.dwi,
+        provenance: args.provenance,
+        dry_run,
+        in_place: args.force,
+    };
+    let out = pipeline::recompute_from_source(source, shell, request).map_err(|e| e.to_string())?;
     for backup in &out.backups {
         println!("backed up {}", backup.display());
     }
-    print_recovery(&out.summary, spec.dry_run);
+    print_recovery(&out.summary, dry_run);
     Ok(0)
-}
-
-fn recompute_spec(args: &RecomputeArgs) -> Result<RecomputeSpec, String> {
-    let (bvec, bval) =
-        if args.force {
-            let bvec = args
-                .input
-                .bvec
-                .clone()
-                .ok_or("--force requires FSL --bvec/--bval inputs")?;
-            let bval = args
-                .input
-                .bval
-                .clone()
-                .ok_or("--force requires FSL --bvec/--bval inputs")?;
-            (bvec, bval)
-        } else {
-            match (&args.out_bvec, &args.out_bval) {
-                (Some(bvec), Some(bval)) => (bvec.clone(), bval.clone()),
-                _ => {
-                    let bvec =
-                        args.input.bvec.as_deref().ok_or(
-                            "specify --out-bvec/--out-bval (or FSL inputs to derive them)",
-                        )?;
-                    let bval =
-                        args.input.bval.as_deref().ok_or(
-                            "specify --out-bvec/--out-bval (or FSL inputs to derive them)",
-                        )?;
-                    (
-                        tagged_sibling(bvec, "recovered"),
-                        tagged_sibling(bval, "recovered"),
-                    )
-                }
-            }
-        };
-    Ok(RecomputeSpec {
-        bvec,
-        bval,
-        mrtrix: args.out_grad.clone(),
-        provenance: args.provenance.clone(),
-        dry_run: args.dry_run,
-        in_place: args.force,
-    })
 }
 
 fn print_recovery(summary: &BvalRecoverySummary, dry_run: bool) {
@@ -405,15 +423,21 @@ fn print_recovery(summary: &BvalRecoverySummary, dry_run: bool) {
         "  recovered non-b0 b-values: {:.0}–{:.0}",
         summary.b_min, summary.b_max
     );
+    println!("  newly classified b0: {}", summary.new_b0_count);
+    for note in &summary.notes {
+        println!("  note: {note}");
+    }
     for path in &summary.outputs {
         println!("  wrote: {path}");
     }
 }
 
 fn finish(report: &Report, report_path: Option<&Path>) -> Result<i32, String> {
-    print_summary(report);
     if let Some(path) = report_path {
         report::write(path, report).map_err(|e| e.to_string())?;
+    }
+    print_summary(report);
+    if let Some(path) = report_path {
         println!("report: {}", path.display());
     }
     Ok(report.exit_code())
@@ -421,9 +445,11 @@ fn finish(report: &Report, report_path: Option<&Path>) -> Result<i32, String> {
 
 fn options(opts: &SchemeOpts) -> AuditOptions {
     let mut audit = AuditOptions::default();
-    audit.shell.tolerance = opts.tolerance;
-    audit.shell.b0_threshold = opts.b0_threshold;
-    audit.flip.shell = audit.shell;
+    audit.flip.shell.tolerance = opts.tolerance;
+    audit.flip.shell.b0_threshold = opts.b0_threshold;
+    if let Some(step) = opts.step {
+        audit.flip.coherence.step = step;
+    }
     audit.flip.margin_threshold = opts.margin_threshold;
     audit.working_shell = opts.shell;
     audit.strict = opts.strict;
@@ -431,15 +457,14 @@ fn options(opts: &SchemeOpts) -> AuditOptions {
     audit
 }
 
-fn load_table(input: &GradientInput) -> Result<(GradientTable, Vec<InputFile>), String> {
-    if let Some(grad) = &input.grad {
-        let table = mrtrix::read(grad).map_err(|e| e.to_string())?;
-        Ok((table, vec![input_file(grad)?]))
-    } else if let (Some(bvec), Some(bval)) = (&input.bvec, &input.bval) {
-        let table = fsl::read(bvec, bval).map_err(|e| e.to_string())?;
-        Ok((table, vec![input_file(bvec)?, input_file(bval)?]))
-    } else {
-        Err("provide --bvec and --bval, or --grad".to_string())
+impl GradientInput {
+    fn source(&self) -> Result<Source<'_>, String> {
+        Source::resolve(
+            self.bvec.as_deref(),
+            self.bval.as_deref(),
+            self.grad.as_deref(),
+        )
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -506,6 +531,9 @@ impl Drop for Heartbeat {
 /// One-line geometry summary of a loaded DWI for the progress log.
 fn describe_volume(info: &VolumeInfo) -> String {
     let s = &info.shape;
+    if s.len() < 3 {
+        return format!("invalid DWI shape {s:?}");
+    }
     let v = info.voxel_sizes;
     format!(
         "{}×{}×{} grid, {} volumes, {:.2}×{:.2}×{:.2} mm, {:?}",
@@ -521,10 +549,14 @@ fn describe_volume(info: &VolumeInfo) -> String {
 }
 
 /// Read a DWI with a live heartbeat, then log its geometry.
-fn read_dwi_with_progress(path: &Path) -> Result<(ndarray::ArrayD<f32>, VolumeInfo), String> {
+fn read_dwi_with_progress(
+    path: &Path,
+    table: &GradientTable,
+    opts: AuditOptions,
+) -> Result<(gradlint_core::volume::LoadedDwi, VolumeInfo), String> {
     eprintln!("DWI: {}", path.display());
     let hb = Heartbeat::start("reading DWI volume (gzip decompress is the bottleneck)");
-    let (volume, info) = read_volume_with_info(path)?;
+    let (volume, info, _) = pipeline::read_dwi(path, table, opts).map_err(|e| e.to_string())?;
     hb.done();
     eprintln!("  {}", describe_volume(&info));
     Ok((volume, info))
@@ -568,9 +600,19 @@ fn print_summary(report: &Report) {
                 .as_ref()
                 .is_some_and(|r| !r.outputs.is_empty()),
         );
+    } else {
+        println!("Scheme only. Gradient orientation was not tested.");
     }
     if let Some(repair) = &report.repair {
         print_repair(repair);
+    }
+    if let Some(checks) = &report.checks {
+        let labels: Vec<_> = checks
+            .entries()
+            .into_iter()
+            .map(|(name, result)| format!("{name}={result}"))
+            .collect();
+        println!("checks: {}", labels.join(", "));
     }
     for note in &report.notes {
         println!("note: {note}");
@@ -582,10 +624,19 @@ fn print_summary(report: &Report) {
 fn print_flip(flip: &FlipResult, repair_followed: bool) {
     println!();
     println!(
-        "gradient orientation check: {} candidate conventions, working shell b={:.0}, {} WM voxels",
+        "gradient orientation check: {} candidate conventions, working shell b={:.0}, {} mask voxels",
         flip.ranking.len(),
         flip.working_b,
         flip.n_wm_voxels
+    );
+    println!(
+        "{} usable fits, {} samples for the top candidate, repair threshold {}%",
+        flip.evidence.n_usable,
+        flip.best.n_samples,
+        report::format_percent(
+            flip.margin_threshold
+                .unwrap_or(gradlint_core::FlipConfig::default().margin_threshold)
+        )
     );
     println!("ranked by fiber coherence (current table is +x+y+z)");
     println!("  rank  coherence  vs current  convention  flag");
@@ -609,12 +660,18 @@ fn print_decision(flip: &FlipResult, repair_followed: bool) {
     println!();
     match flip.decision {
         Decision::Pass => println!(
-            "decision: {} — gradient table is correct ({}); {:.2}% ahead of the next convention ({}).",
+            "decision: {} — no evidence of a signed axis permutation error among tested conventions ({}); {:.2}% ahead of the next convention ({}).",
             style::paint("PASS", style::PASS, color),
             flip.best.label,
             flip.relative_margin * 100.0,
             flip.runner_up.label
         ),
+        Decision::Warn if flip.evidence.inconclusive => {
+            println!(
+                "decision: {} — inconclusive orientation, repair disabled.",
+                style::paint("WARN", style::WARN, color)
+            );
+        }
         Decision::Warn => {
             println!(
                 "decision: {} — best convention {} leads the runner-up ({}) by only {:.2}%; too close to call.",
@@ -626,7 +683,7 @@ fn print_decision(flip: &FlipResult, repair_followed: bool) {
             if repair_followed {
                 println!("  force-repair applied despite the thin margin (--force-repair); verify the result.");
             } else {
-                println!("  not auto-repairing; re-check with dwigradcheck or a larger --step.");
+                println!("  correction withheld. Review the image and gradient pairing.");
             }
         }
         Decision::Flag => {
@@ -639,7 +696,13 @@ fn print_decision(flip: &FlipResult, repair_followed: bool) {
             if let Some(label) = &flip.recommended_label {
                 println!("  recommended repair: {} (label {})", axis_remap(label), label);
                 if !repair_followed {
-                    println!("  verify volume-to-gradient pairing, then run `gradlint audit ... --apply-repair` to write corrected gradients.");
+                    if flip.evidence.handedness_conflict {
+                        println!("  repair disabled (sform and qform disagree on handedness).");
+                    } else if flip.evidence.amplitude_blocked {
+                        println!("  repair withheld (non-unit gradient norms; resolve b-values before applying orientation repairs).");
+                    } else {
+                        println!("  verify volume-to-gradient pairing, then run `gradlint audit ... --apply-repair` to write corrected gradients.");
+                    }
                 }
             }
         }
@@ -751,35 +814,6 @@ fn print_profile(read: &ReadTimings, detect: &DetectTimings, total: Duration) {
     println!("  total      {total:8.3}");
 }
 
-fn read_volume_with_info(path: &Path) -> Result<(ndarray::ArrayD<f32>, VolumeInfo), String> {
-    gradlint_core::read_volume_with_info(path).map_err(|e| e.to_string())
-}
-
-fn read_optional_mask(path: Option<&Path>) -> Result<Option<Vec<bool>>, String> {
-    match path {
-        Some(p) => Ok(Some(
-            gradlint_core::read_mask(p).map_err(|e| e.to_string())?,
-        )),
-        None => Ok(None),
-    }
-}
-
-fn input_file(path: &Path) -> Result<InputFile, String> {
-    InputFile::of(path).map_err(|e| e.to_string())
-}
-
-fn tagged_sibling(path: &Path, tag: &str) -> PathBuf {
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("gradlint");
-    let name = match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) => format!("{stem}.{tag}.{ext}"),
-        None => format!("{stem}.{tag}"),
-    };
-    path.with_file_name(name)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,6 +856,7 @@ mod tests {
         let flip = FlipResult {
             working_b: 1000.0,
             n_wm_voxels: 10,
+            evidence: Default::default(),
             mask_mean_fa: 0.4,
             ranking: vec![score("-x+y+z", flip_x, 0.9), score("+x+y+z", id, 0.6)],
             best: score("-x+y+z", flip_x, 0.9),

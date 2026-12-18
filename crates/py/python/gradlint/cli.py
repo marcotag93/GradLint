@@ -13,7 +13,7 @@ import sys
 from typing import Any
 
 from . import __version__, _gradlint
-from .report.model import Report
+from .report.model import Report, figure_slugs
 
 _EXIT = {"PASS": 0, "WARN": 3, "FLAG": 0}
 
@@ -28,6 +28,7 @@ flags (see `gradlint <command> -h` for the per-command list):
   scheme     --tolerance F  --b0-threshold F  --shell B  --step VOXELS
              --margin-threshold F  --strict
   output     --report FILE  --figures DIR (HTML report + figure PNGs)
+             --glyph-center I,J,K  --glyph-roi {auto,inferior,both} [audit/detect-flip]
   batch      --bids DIR (audit a whole BIDS tree)  --profile (per-stage timing) [audit]
   audit fix  --out-bvec FILE  --out-bval FILE  --out-grad FILE  --provenance FILE
              --dry-run  --apply-repair  --force  --force-repair
@@ -39,7 +40,6 @@ exit codes: 0 PASS/FLAG/repaired-WARN, 3 unrepaired WARN
 # Author / contact for `-v`/`--version`. Name mirrors pyproject authors;
 # affiliation + institutional email aren't standard package-metadata fields.
 _AUTHOR = "Marco Tagliaferri"
-_ROLE = "PhD candidate in Cognitive Neuroscience"
 _AFFILIATION = "Center for Mind/Brain Sciences (CIMeC), University of Trento, Italy"
 _EMAILS = ("marco.tagliaferri@unitn.it", "marco.tagliaferri93@gmail.com")
 
@@ -47,15 +47,17 @@ _EMAILS = ("marco.tagliaferri@unitn.it", "marco.tagliaferri93@gmail.com")
 def _version_text() -> str:
     libdeflate = "on" if "libdeflate" in _gradlint.build_features() else "off"
     emails = "  ".join(f"<{e}>" for e in _EMAILS)
+    separator = "=" * 60
     return (
-        f"gradlint {__version__} (core {_gradlint.version()}, "
+        f"{separator}\n"
+        "GradLint\n"
+        f"Version: {__version__} (core {_gradlint.version()}, "
         f"libdeflate: {libdeflate})\n"
-        "\n"
-        f"Author: "
-        "\n"
-        f"{_AUTHOR} — {_ROLE}\n"
+        f"Author: {_AUTHOR}, PhD\n"
         f"{_AFFILIATION}\n"
-        f"{emails}"
+        "https://github.com/marcotag93/GradLint\n"
+        f"{emails}\n"
+        f"{separator}"
     )
 
 
@@ -131,6 +133,48 @@ def _add_scheme_opts(
     )
 
 
+def _add_glyph_opts(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--glyph-center",
+        metavar="I,J,K",
+        default=None,
+        help="explicit 0-based native NIfTI voxel center i,j,k for glyph ROI "
+        "(requires --figures and --dwi)",
+    )
+    p.add_argument(
+        "--glyph-roi",
+        choices=("auto", "inferior", "both"),
+        default=None,
+        help="glyph ROI mode: auto (default, central/supratentorial WM density), "
+        "inferior, or both (requires --figures and --dwi)",
+    )
+
+
+def _parse_glyph_center(raw: str) -> tuple[int, int, int]:
+    parts = [part.strip() for part in raw.split(",")]
+    if len(parts) != 3:
+        raise ValueError(
+            f"invalid --glyph-center {raw!r}: "
+            "expected three non-negative integers i,j,k"
+        )
+    values: list[int] = []
+    for part in parts:
+        try:
+            value = int(part)
+        except ValueError as exc:
+            raise ValueError(
+                f"invalid --glyph-center {raw!r}: "
+                "expected three non-negative integers i,j,k"
+            ) from exc
+        if value < 0:
+            raise ValueError(
+                f"invalid --glyph-center {raw!r}: "
+                "expected three non-negative integers i,j,k"
+            )
+        values.append(value)
+    return (values[0], values[1], values[2])
+
+
 def _add_strict(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--strict",
@@ -203,12 +247,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="audit every *_dwi under a BIDS dataset root and write derivatives",
     )
     p_audit.add_argument(
+        "--tsv", action="store_true", help="also write dataset_summary.tsv with --bids"
+    )
+    p_audit.add_argument(
         "--profile",
         action="store_true",
         help="print a per-stage timing breakdown (decompress/convert/fit/coherence; "
         "requires --dwi)",
     )
     _add_scheme_opts(p_audit)
+    _add_glyph_opts(p_audit)
     _add_strict(p_audit)
     _add_repair_opts(p_audit)
 
@@ -221,6 +269,13 @@ def build_parser() -> argparse.ArgumentParser:
     _add_gradients(p_flip)
     p_flip.add_argument("--mask", help="white-matter / brain mask NIfTI")
     _add_scheme_opts(p_flip, norm_tol=False)
+    _add_glyph_opts(p_flip)
+    p_flip.add_argument(
+        "--step-mm",
+        type=float,
+        metavar="MM",
+        help="experimental physical step in mm, mutually exclusive with --step",
+    )
 
     p_recompute = sub.add_parser(
         "recompute-bval",
@@ -228,6 +283,10 @@ def build_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
     )
     _add_gradients(p_recompute)
+    p_recompute.add_argument(
+        "--dwi",
+        help="DWI NIfTI header for cross-format conversion (header-only)",
+    )
     p_recompute.add_argument(
         "--b0-threshold",
         type=float,
@@ -237,7 +296,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_recompute.add_argument("--out-bvec", help="corrected bvec output")
     p_recompute.add_argument("--out-bval", help="corrected bval output")
     p_recompute.add_argument(
-        "--out-grad", help="also write a corrected MRtrix .b table"
+        "--out-grad",
+        help="corrected MRtrix .b output (needs --dwi when converting from FSL)",
     )
     p_recompute.add_argument("--provenance", help="write a provenance log here")
     p_recompute.add_argument(
@@ -274,32 +334,63 @@ def _print_summary(report: Report) -> None:
         verdict = _paint(f.decision, _VERDICT_COLOR.get(f.decision, 245))
         print(
             f"flip: {verdict} — best {f.best.label} "
-            f"(margin {f.relative_margin * 100:.2f}%, {f.n_wm_voxels} WM voxels)"
+            f"(margin {f.relative_margin * 100:.2f}%, "
+            f"threshold {f.margin_threshold * 100:g}%, {f.n_wm_voxels} mask voxels)"
         )
+    else:
+        print("Scheme only. Gradient orientation was not tested.")
     if report.repair is not None:
         out = ", ".join(report.repair.outputs) or "(dry-run, not written)"
         print(f"repair: {_paint(report.repair.label, _REPAIR_COLOR)} -> {out}")
+    if report.angular:
+        for shell in report.angular.shells:
+            if detail := shell.angular_detail:
+                print(f"b={shell.nominal_b:g} — {detail}")
+    if report.checks:
+        labels = (f"{k}={v.label}" for k, v in report.checks.items())
+        print("checks: " + ", ".join(labels))
     for note in report.notes:
         print(f"note: {note}")
 
 
 def _write_figures(
-    report: Report, out_dir: str, glyphs: dict[str, Any] | None = None
+    report: Report,
+    out_dir: str,
+    glyphs: dict[str, Any] | None = None,
+    *,
+    glyph_center: tuple[int, int, int] | None = None,
+    glyph_roi: str = "auto",
 ) -> None:
     # Lazy import: matplotlib/jinja2 load only when --figures is used.
     from pathlib import Path
 
-    from .report.figures import build_figures, save_figure_data
-    from .report.html import render_html
-
     dest = Path(out_dir)
-    dest.mkdir(parents=True, exist_ok=True)
-    figures = build_figures(report, glyphs=glyphs)
-    (dest / "report.html").write_text(
-        render_html(report, figure_data=figures), encoding="utf-8"
-    )
-    pngs = save_figure_data(figures, dest)
-    print(f"figures: {dest} ({len(pngs)} PNG + report.html)")
+    written: list[str] = []
+    try:
+        from .report.figures import build_figures, save_figure_data
+        from .report.html import render_html
+
+        figures = build_figures(
+            report,
+            glyphs=glyphs,
+            glyph_center=glyph_center,
+            glyph_roi=glyph_roi,
+        )
+        html = render_html(report, figure_data=figures)
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "report.html").write_text(html, encoding="utf-8")
+        written.append("report.html")
+        for slug, uri in figures.items():
+            written.extend(p.name for p in save_figure_data({slug: uri}, dest))
+    except Exception as exc:
+        expected = ["report.html"]
+        slugs = figure_slugs(report, glyphs is not None, glyph_roi=glyph_roi)
+        expected.extend(f"{slug}.png" for slug in slugs)
+        missing = ", ".join(name for name in expected if name not in written)
+        print(
+            f"warning: figures {dest}: {exc}; not generated: {missing}", file=sys.stderr
+        )
+    print(f"figures: {dest} (generated this run: {', '.join(written) or 'none'})")
 
 
 def _print_profile(profile: dict[str, float]) -> None:
@@ -317,16 +408,11 @@ def _emit_bids(summary_json: str) -> int:
         status = _paint(entry["status"], _VERDICT_COLOR.get(entry["status"], 245))
         print(f"{entry['name']}: {status}")
     print(f"summary: {summary['summary_path']}")
+    if not summary["n_evaluated"]:
+        print("error: no evaluable DWI runs", file=sys.stderr)
+    elif not summary["complete"]:
+        print("warning: incomplete BIDS coverage", file=sys.stderr)
     return int(summary["exit_code"])
-
-
-def _recovered_sibling(path: str) -> str:
-    from pathlib import Path
-
-    p = Path(path)
-    if p.suffix:
-        return str(p.with_name(f"{p.stem}.recovered{p.suffix}"))
-    return str(p.with_name(f"{p.name}.recovered"))
 
 
 def _emit_recovery(summary: dict[str, Any], dry_run: bool) -> None:
@@ -342,6 +428,9 @@ def _emit_recovery(summary: dict[str, Any], dry_run: bool) -> None:
     print(f"  shells before: {fmt(summary['before'])}")
     print(f"  shells after:  {fmt(summary['after'])}")
     print(f"  recovered non-b0 b-values: {summary['b_min']:.0f}–{summary['b_max']:.0f}")
+    print(f"  newly classified b0: {summary['new_b0_count']}")
+    for note in summary["notes"]:
+        print(f"  note: {note}")
     for path in summary["outputs"]:
         print(f"  wrote: {path}")
 
@@ -349,30 +438,15 @@ def _emit_recovery(summary: dict[str, Any], dry_run: bool) -> None:
 def _run_recompute(args: argparse.Namespace) -> int:
     import json
 
-    if args.force:
-        if not (args.bvec and args.bval):
-            print("error: --force requires --bvec/--bval inputs", file=sys.stderr)
-            return 1
-        out_bvec, out_bval = args.bvec, args.bval
-    elif args.out_bvec and args.out_bval:
-        out_bvec, out_bval = args.out_bvec, args.out_bval
-    elif args.bvec and args.bval:
-        out_bvec = _recovered_sibling(args.bvec)
-        out_bval = _recovered_sibling(args.bval)
-    else:
-        print(
-            "error: specify --out-bvec/--out-bval (or --bvec/--bval to derive them)",
-            file=sys.stderr,
-        )
-        return 1
     try:
         summary = _gradlint.recompute_bval(
-            out_bvec,
-            out_bval,
+            args.out_bvec,
+            args.out_bval,
             bvec=args.bvec,
             threads=args.nthreads,
             bval=args.bval,
             grad=args.grad,
+            dwi=args.dwi,
             out_grad=args.out_grad,
             provenance=args.provenance,
             b0_threshold=args.b0_threshold,
@@ -391,15 +465,22 @@ def _emit(
     report_path: str | None,
     figures_dir: str | None,
     glyphs: dict[str, Any] | None = None,
+    *,
+    glyph_center: tuple[int, int, int] | None = None,
+    glyph_roi: str = "auto",
 ) -> int:
     report = Report.from_json(text)
     _print_summary(report)
     if report_path:
-        with open(report_path, "w", encoding="utf-8") as fh:
-            fh.write(text)
         print(f"report: {report_path}")
     if figures_dir:
-        _write_figures(report, figures_dir, glyphs)
+        _write_figures(
+            report,
+            figures_dir,
+            glyphs,
+            glyph_center=glyph_center,
+            glyph_roi=glyph_roi,
+        )
     return _report_exit_code(report)
 
 
@@ -420,15 +501,40 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.command == "audit":
+        if args.tsv and args.bids is None:
+            print("error: --tsv requires --bids", file=sys.stderr)
+            return 1
+        if args.bids is not None:
+            for name in (
+                "bvec",
+                "bval",
+                "grad",
+                "dwi",
+                "mask",
+                "report",
+                "figures",
+                "glyph_center",
+                "glyph_roi",
+            ):
+                if getattr(args, name) is not None:
+                    flag = name.replace("_", "-")
+                    print(f"error: --{flag} conflicts with --bids", file=sys.stderr)
+                    return 1
+            if not args.bids:
+                print("error: --bids requires a directory", file=sys.stderr)
+                return 1
+        if args.mask is not None and not args.dwi:
+            print("error: --mask requires --dwi", file=sys.stderr)
+            return 1
         repair_options = (
             args.apply_repair
             or args.force_repair
             or args.dry_run
             or args.force
-            or args.out_bvec
-            or args.out_bval
-            or args.out_grad
-            or args.provenance
+            or args.out_bvec is not None
+            or args.out_bval is not None
+            or args.out_grad is not None
+            or args.provenance is not None
         )
         if repair_options and (args.bids or args.profile):
             print(
@@ -440,6 +546,37 @@ def main(argv: list[str] | None = None) -> int:
             print("error: --profile is not supported with --bids", file=sys.stderr)
             return 1
 
+    glyph_center: tuple[int, int, int] | None = None
+    glyph_roi = "auto"
+    if args.command in {"audit", "detect-flip"}:
+        if args.glyph_center is not None and args.glyph_roi is not None:
+            print(
+                "error: --glyph-center cannot be combined with --glyph-roi",
+                file=sys.stderr,
+            )
+            return 1
+        if args.glyph_center is not None:
+            try:
+                glyph_center = _parse_glyph_center(args.glyph_center)
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
+        if args.glyph_center is not None or args.glyph_roi is not None:
+            if not args.figures:
+                print(
+                    "error: --glyph-center/--glyph-roi requires --figures",
+                    file=sys.stderr,
+                )
+                return 1
+            if not args.dwi:
+                print(
+                    "error: --glyph-center/--glyph-roi requires --dwi",
+                    file=sys.stderr,
+                )
+                return 1
+        if args.glyph_roi is not None:
+            glyph_roi = args.glyph_roi
+
     glyphs: dict[str, Any] | None = None
     try:
         if args.command == "recompute-bval":
@@ -447,6 +584,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "inspect":
             text = _gradlint.inspect(
                 bvec=args.bvec,
+                report_path=args.report,
+                figures=args.figures,
                 threads=args.nthreads,
                 bval=args.bval,
                 grad=args.grad,
@@ -460,6 +599,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.bids:
                 summary = _gradlint.audit_bids(
                     args.bids,
+                    tsv=args.tsv,
                     threads=args.nthreads,
                     tolerance=args.tolerance,
                     b0_threshold=args.b0_threshold,
@@ -482,6 +622,8 @@ def main(argv: list[str] | None = None) -> int:
                 result = audit_profiled(
                     args.dwi,
                     bvec=args.bvec,
+                    report_path=args.report,
+                    figures=args.figures,
                     threads=args.nthreads,
                     bval=args.bval,
                     grad=args.grad,
@@ -498,13 +640,22 @@ def main(argv: list[str] | None = None) -> int:
                     text, profile, glyphs = result
                 else:
                     text, profile = result
-                rc = _emit(text, args.report, args.figures, glyphs)
+                rc = _emit(
+                    text,
+                    args.report,
+                    args.figures,
+                    glyphs,
+                    glyph_center=glyph_center,
+                    glyph_roi=glyph_roi,
+                )
                 _print_profile(profile)
                 return rc
             if args.figures and args.dwi:
                 text, glyphs = _gradlint.audit_with_glyphs(
                     args.dwi,
                     bvec=args.bvec,
+                    report_path=args.report,
+                    figures=args.figures,
                     threads=args.nthreads,
                     bval=args.bval,
                     grad=args.grad,
@@ -528,6 +679,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 text = _gradlint.audit(
                     bvec=args.bvec,
+                    report_path=args.report,
+                    figures=args.figures,
                     threads=args.nthreads,
                     bval=args.bval,
                     grad=args.grad,
@@ -558,6 +711,8 @@ def main(argv: list[str] | None = None) -> int:
             result = detect_flip(
                 args.dwi,
                 bvec=args.bvec,
+                report_path=args.report,
+                figures=args.figures,
                 threads=args.nthreads,
                 bval=args.bval,
                 grad=args.grad,
@@ -566,17 +721,24 @@ def main(argv: list[str] | None = None) -> int:
                 b0_threshold=args.b0_threshold,
                 shell=args.shell,
                 step=args.step,
+                step_mm=args.step_mm,
                 margin_threshold=args.margin_threshold,
             )
             if args.figures:
                 text, glyphs = result
             else:
                 text = result
+        return _emit(
+            text,
+            args.report,
+            args.figures,
+            glyphs,
+            glyph_center=glyph_center,
+            glyph_roi=glyph_roi,
+        )
     except Exception as exc:  # native bindings raise on bad input / IO
         print(f"error: {exc}", file=sys.stderr)
         return 1
-
-    return _emit(text, args.report, args.figures, glyphs)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,5 @@
 //! Canonical QC report aggregating every result for the rendering layer.
 
-use std::fs::File;
-use std::io::BufWriter;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -104,7 +102,120 @@ pub struct BvalRecoverySummary {
     pub b_max: f64,
     pub before: Vec<ShellCount>,
     pub after: Vec<ShellCount>,
+    #[serde(default)]
+    pub new_b0_count: usize,
+    #[serde(default)]
+    pub notes: Vec<String>,
     pub outputs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "outcome", rename_all = "snake_case")]
+pub enum Check<T> {
+    Executed(T),
+    NotRequested,
+    Unsupported,
+    Inconclusive,
+}
+
+impl<T> Check<T> {
+    fn label(&self, outcome: impl FnOnce(&T) -> &'static str) -> &'static str {
+        match self {
+            Check::Executed(value) => outcome(value),
+            Check::NotRequested => "not_requested",
+            Check::Unsupported => "unsupported",
+            Check::Inconclusive => "inconclusive",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteOutcome {
+    NotNeeded,
+    ConsentRequired,
+    ForceRequired,
+    Identity,
+    InsufficientEvidence,
+    HandednessConflict,
+    AmplitudeBlocked,
+    DryRun,
+    Applied,
+    Forced,
+}
+
+impl WriteOutcome {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            WriteOutcome::NotNeeded => "not_needed",
+            WriteOutcome::ConsentRequired => "consent_required",
+            WriteOutcome::ForceRequired => "force_required",
+            WriteOutcome::Identity => "identity",
+            WriteOutcome::InsufficientEvidence => "insufficient_evidence",
+            WriteOutcome::HandednessConflict => "handedness_conflict",
+            WriteOutcome::AmplitudeBlocked => "amplitude_blocked",
+            WriteOutcome::DryRun => "dry_run",
+            WriteOutcome::Applied => "applied",
+            WriteOutcome::Forced => "forced",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Checks {
+    pub scheme: Check<Status>,
+    pub nifti_geometry: Check<Status>,
+    pub volume_count: Check<Status>,
+    pub discrete_48: Check<Decision>,
+    pub signal_bvalue: Check<Status>,
+    pub shell_concordance: Check<Status>,
+    pub preprocessing_rotation: Check<Status>,
+    pub intra_shell_order: Check<Status>,
+    pub repair_write: Check<WriteOutcome>,
+}
+
+impl Checks {
+    #[must_use]
+    pub fn entries(&self) -> [(&'static str, &'static str); 9] {
+        let decision = |d: &Decision| Status::from(*d).label();
+        [
+            ("scheme", self.scheme.label(|s| s.label())),
+            ("nifti_geometry", self.nifti_geometry.label(|s| s.label())),
+            ("volume_count", self.volume_count.label(|s| s.label())),
+            ("discrete_48", self.discrete_48.label(decision)),
+            ("signal_bvalue", self.signal_bvalue.label(|s| s.label())),
+            (
+                "shell_concordance",
+                self.shell_concordance.label(|s| s.label()),
+            ),
+            (
+                "preprocessing_rotation",
+                self.preprocessing_rotation.label(|s| s.label()),
+            ),
+            (
+                "intra_shell_order",
+                self.intra_shell_order.label(|s| s.label()),
+            ),
+            ("repair_write", self.repair_write.label(|w| w.label())),
+        ]
+    }
+}
+
+impl Default for Checks {
+    fn default() -> Self {
+        Self {
+            scheme: Check::NotRequested,
+            nifti_geometry: Check::NotRequested,
+            volume_count: Check::NotRequested,
+            discrete_48: Check::NotRequested,
+            signal_bvalue: Check::NotRequested,
+            shell_concordance: Check::Unsupported,
+            preprocessing_rotation: Check::Unsupported,
+            intra_shell_order: Check::Unsupported,
+            repair_write: Check::NotRequested,
+        }
+    }
 }
 
 /// Canonical QC report consumed by the Python rendering layer.
@@ -117,11 +228,19 @@ pub struct Report {
     pub timestamp: String,
     pub status: Status,
     pub inputs: Vec<InputFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<crate::io::provenance::ImageContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bids: Option<crate::bids_batch::BidsSources>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Checks>,
     pub scheme: SchemeTable,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shells: Option<ShellSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub b0_drift: Option<B0Drift>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_bvalue: Option<crate::signal::SignalSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub angular: Option<AngularSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -144,14 +263,24 @@ impl Report {
             timestamp: now_rfc3339(),
             status: Status::Pass,
             inputs: Vec::new(),
+            image: None,
+            bids: None,
+            checks: Some(Checks::default()),
             scheme,
             shells: None,
             b0_drift: None,
+            signal_bvalue: None,
             angular: None,
             flip: None,
             repair: None,
             norm_stats: None,
             notes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn record_write(&mut self, outcome: WriteOutcome) {
+        if let Some(checks) = &mut self.checks {
+            checks.repair_write = Check::Executed(outcome);
         }
     }
 
@@ -222,8 +351,7 @@ impl Report {
     /// Pipeline gate exit code: block only when WARN has no applied repair.
     #[must_use]
     pub fn exit_code(&self) -> i32 {
-        if self.status == Status::Warn
-            && self.repair.as_ref().map_or(true, |r| r.outputs.is_empty())
+        if self.status == Status::Warn && self.repair.as_ref().is_none_or(|r| r.outputs.is_empty())
         {
             3
         } else {
@@ -234,12 +362,34 @@ impl Report {
 
 /// Write a report as pretty-printed JSON.
 pub fn write(path: impl AsRef<Path>, report: &Report) -> Result<()> {
-    let writer = BufWriter::new(File::create(path)?);
-    serde_json::to_writer_pretty(writer, report)?;
+    use crate::io::output::{Destinations, Plan};
+    Destinations {
+        report: Some(path.as_ref().to_owned()),
+        ..Destinations::default()
+    }
+    .emit(report, Plan::new(&report.inputs))?;
     Ok(())
 }
 
-fn now_rfc3339() -> String {
+/// Format a fraction as a percentage without float noise (e.g. `0.07` → `"7"`).
+#[must_use]
+pub fn format_percent(fraction: f64) -> String {
+    let pct = fraction * 100.0;
+    let rounded = format!("{pct:.6}");
+    let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "0" && pct > 0.0 {
+        let sci = format!("{pct:.5e}");
+        if let Some((mantissa, exp)) = sci.split_once('e') {
+            let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+            return format!("{mantissa}e{exp}");
+        }
+        sci
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn now_rfc3339() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_default()
@@ -275,6 +425,7 @@ mod tests {
         FlipResult {
             working_b: 1000.0,
             n_wm_voxels: 5,
+            evidence: Default::default(),
             mask_mean_fa: 0.4,
             ranking: vec![best.clone()],
             best: best.clone(),
@@ -385,5 +536,30 @@ mod tests {
         write(&path, &r).unwrap();
         let back: Report = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(back, r);
+    }
+
+    #[test]
+    fn checks_entries_preserve_canonical_order_and_labels() {
+        let checks = Checks {
+            scheme: Check::Executed(Status::Pass),
+            nifti_geometry: Check::Inconclusive,
+            discrete_48: Check::Executed(Decision::Flag),
+            repair_write: Check::Executed(WriteOutcome::ConsentRequired),
+            ..Checks::default()
+        };
+        assert_eq!(
+            checks.entries(),
+            [
+                ("scheme", "PASS"),
+                ("nifti_geometry", "inconclusive"),
+                ("volume_count", "not_requested"),
+                ("discrete_48", "FLAG"),
+                ("signal_bvalue", "not_requested"),
+                ("shell_concordance", "unsupported"),
+                ("preprocessing_rotation", "unsupported"),
+                ("intra_shell_order", "unsupported"),
+                ("repair_write", "consent_required"),
+            ]
+        );
     }
 }

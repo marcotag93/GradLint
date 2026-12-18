@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use ndarray::ArrayD;
+use crate::volume::{Dwi, LoadedDwi, ReadTimings};
 
 use crate::angular::{analyze, AngularConfig};
 use crate::consistency::check_volume_count;
@@ -15,10 +15,13 @@ use crate::flip::{
 };
 use crate::frame::{default_step, voxel_frame_map, FrameMaps, GradientFrame};
 use crate::gradient::GradientTable;
-use crate::io::provenance::{self, FrameProvenance, InputFile, Provenance};
+use crate::io::output::{Destinations, Plan, Policy};
+use crate::io::provenance::{FrameProvenance, ImageContext, ImageFile, InputFile, Provenance};
+use crate::io::source::{RecoveryRoute, Source};
 use crate::io::{fsl, mrtrix};
-use crate::repair::{apply_transform, prepare_output, Repair};
+use crate::repair::{apply_transform, Repair};
 use crate::report::{BvalRecoverySummary, RepairInfo, Report, SchemeTable, ShellCount, Status};
+use crate::report::{Check, WriteOutcome};
 use crate::scheme_qc;
 use crate::shell::{b0_drift, detect_shells, summarize, B0Drift, Shell, ShellConfig};
 use crate::volume::mean_for_volumes;
@@ -32,7 +35,6 @@ const LOW_MASK_FA: f64 = 0.30;
 /// Tuning shared across the QC pipelines.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AuditOptions {
-    pub shell: ShellConfig,
     pub angular: AngularConfig,
     pub flip: FlipConfig,
     /// Explicit working-shell b-value for flip detection; auto-selected if `None`.
@@ -41,16 +43,54 @@ pub struct AuditOptions {
     pub strict: bool,
     /// Unit-norm tolerance for the amplitude-encoding check.
     pub norm_tolerance: f64,
+    pub mask_volumes: usize,
+    pub geometry_checked: bool,
+    pub handedness_conflict: bool,
+}
+
+impl AuditOptions {
+    pub(crate) fn validate(self) -> Result<()> {
+        self.flip.validate()?;
+        if !self.norm_tolerance.is_finite() || self.norm_tolerance < 0.0 {
+            return Err(Error::InvalidParameter(
+                "norm-tolerance must be finite and non-negative".into(),
+            ));
+        }
+        if self
+            .working_shell
+            .is_some_and(|b| !b.is_finite() || b <= self.flip.shell.b0_threshold)
+        {
+            return Err(Error::InvalidParameter(
+                "shell must be finite and above b0-threshold".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_inputs(self, table: &GradientTable, inputs: &[InputFile]) -> Result<()> {
+        self.validate()?;
+        validate_table(table, inputs, self.flip.shell.b0_threshold)
+    }
+}
+
+fn validate_table(table: &GradientTable, inputs: &[InputFile], threshold: f64) -> Result<()> {
+    let vectors = inputs
+        .first()
+        .map_or("gradient table", |file| file.path.as_str());
+    let values = inputs.get(1).map_or(vectors, |file| file.path.as_str());
+    table.validate(vectors, values, Some(threshold))
 }
 
 impl Default for AuditOptions {
     fn default() -> Self {
         Self {
-            shell: ShellConfig::default(),
             angular: AngularConfig::default(),
             flip: FlipConfig::default(),
             working_shell: None,
             strict: false,
+            mask_volumes: 0,
+            geometry_checked: false,
+            handedness_conflict: false,
             norm_tolerance: scheme_qc::DEFAULT_NORM_TOLERANCE,
         }
     }
@@ -63,8 +103,103 @@ pub fn apply_geometry(
     frame: GradientFrame,
     step: Option<f64>,
 ) {
+    options.geometry_checked = true;
+    options.handedness_conflict = info.handedness_conflict;
     options.flip.frame_map = voxel_frame_map(frame, info);
+    options.flip.step_axes = None;
     options.flip.coherence.step = step.unwrap_or_else(|| default_step(info));
+}
+
+pub fn validate_step_mm(step: Option<f64>, step_mm: Option<f64>) -> Result<()> {
+    if let Some(mm) = step_mm {
+        if step.is_some() || !mm.is_finite() || mm <= 0.0 {
+            return Err(Error::InvalidParameter(
+                "step_mm must be finite, positive and mutually exclusive with step".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Destinations {
+    pub fn detection_geometry(
+        &mut self,
+        options: &mut AuditOptions,
+        info: &VolumeInfo,
+        frame: GradientFrame,
+        step: Option<f64>,
+        step_mm: Option<f64>,
+    ) -> Result<()> {
+        validate_step_mm(step, step_mm)?;
+        let step_axes = match step_mm {
+            Some(mm) => {
+                let steps = info.voxel_sizes.map(|size| mm / size);
+                for value in steps {
+                    crate::coherence::CoherenceConfig { step: value }.validate()?;
+                }
+                Some((mm, steps))
+            }
+            None => None,
+        };
+        self.apply_geometry(options, info, frame, step);
+        if let Some((mm, steps)) = step_axes {
+            options.flip.step_axes = Some(steps);
+            if let Some(image) = &mut self.image {
+                image.step_voxels = None;
+                image.step_mm = Some(mm);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_geometry(
+        &mut self,
+        options: &mut AuditOptions,
+        info: &VolumeInfo,
+        frame: GradientFrame,
+        step: Option<f64>,
+    ) {
+        apply_geometry(options, info, frame, step);
+        self.image = self
+            .dwi
+            .as_deref()
+            .map(|path| image_context(path, self.mask.as_deref(), info, frame, options));
+    }
+}
+
+pub(crate) fn image_context(
+    dwi: &std::path::Path,
+    mask: Option<&std::path::Path>,
+    info: &VolumeInfo,
+    frame: GradientFrame,
+    options: &AuditOptions,
+) -> ImageContext {
+    use crate::volume::AffineSource;
+    ImageContext {
+        dwi: ImageFile::new(dwi),
+        mask: mask.map(ImageFile::new),
+        mask_source: if mask.is_some() {
+            "supplied"
+        } else {
+            "fa_proxy"
+        }
+        .into(),
+        input_format: input_format(frame).into(),
+        affine_source: match info.source {
+            AffineSource::Sform => "sform",
+            AffineSource::Qform => "qform",
+        }
+        .into(),
+        affine_determinant_sign: info.spatial_determinant().signum(),
+        affine: info.affine,
+        shape: info.shape.clone(),
+        voxel_sizes: info.voxel_sizes,
+        spatial_unit: "mm".into(),
+        step_voxels: Some(options.flip.coherence.step),
+        step_mm: None,
+        margin_threshold: options.flip.margin_threshold,
+        fa_threshold: mask.is_none().then_some(options.flip.fit.fa_threshold),
+    }
 }
 
 /// Scheme-only QC: shells + angular metrics, no image required.
@@ -73,23 +208,101 @@ pub fn inspect(
     inputs: Vec<InputFile>,
     options: AuditOptions,
 ) -> Result<Report> {
-    scheme_qc::apply(scheme_report(table, inputs, options), options.strict)
+    options.validate_inputs(table, &inputs)?;
+    scheme_qc::apply(scheme_report(table, inputs, options)?, options.strict)
 }
 
 /// Assemble the scheme metrics without applying scheme-quality gating; the
 /// public entry points add the [`scheme_qc`] pass once, at the end.
-fn scheme_report(table: &GradientTable, inputs: Vec<InputFile>, options: AuditOptions) -> Report {
-    Report::new(SchemeTable::from_table(table))
+fn scheme_report(
+    table: &GradientTable,
+    inputs: Vec<InputFile>,
+    options: AuditOptions,
+) -> Result<Report> {
+    Ok(Report::new(SchemeTable::from_table(table))
         .with_inputs(inputs)
-        .with_shells(summarize(&table.bvals, options.shell))
-        .with_angular(analyze(table, options.shell, options.angular))
-        .with_norm_stats(table.norm_stats(options.shell.b0_threshold, options.norm_tolerance))
+        .with_shells(summarize(&table.bvals, options.flip.shell))
+        .with_angular(analyze(table, options.flip.shell, options.angular)?)
+        .with_norm_stats(table.norm_stats(options.flip.shell.b0_threshold, options.norm_tolerance)))
+}
+
+pub fn read_optional_mask(
+    path: Option<impl AsRef<std::path::Path>>,
+    info: Option<&VolumeInfo>,
+    options: &mut AuditOptions,
+) -> Result<Option<Vec<bool>>> {
+    options.mask_volumes = 0;
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let Some(info) = info else {
+        return Err(Error::InvalidParameter("--mask requires --dwi".into()));
+    };
+    let mask = crate::volume::read_grid_mask(path.as_ref(), info)?;
+    options.mask_volumes = mask.volumes;
+    Ok(Some(mask.values))
+}
+
+fn image_notes(mut report: Report, options: AuditOptions) -> Report {
+    if options.flip.step_axes.is_some() {
+        report = report.with_note("Experimental physical stepping. Margins and decisions are not clinically validated for this metric.");
+    }
+    if options.handedness_conflict {
+        report = report.with_note("sform and qform disagree on handedness: using sform for analysis only, repair disabled");
+    }
+    if options.mask_volumes > 1 {
+        report = report.with_note(format!(
+            "4-D mask: using volume 0 of {}",
+            options.mask_volumes
+        ));
+    }
+    if let Some(flip) = &mut report.flip {
+        flip.evidence.handedness_conflict = options.handedness_conflict;
+        if let Some(checks) = &mut report.checks {
+            checks.volume_count = Check::Executed(Status::Pass);
+            checks.nifti_geometry = if options.handedness_conflict {
+                Check::Inconclusive
+            } else if options.geometry_checked {
+                Check::Executed(Status::Pass)
+            } else {
+                Check::Unsupported
+            };
+            checks.discrete_48 = if flip.evidence.inconclusive {
+                Check::Inconclusive
+            } else {
+                Check::Executed(flip.decision)
+            };
+        }
+        if flip.evidence.n_nonfinite > 0 {
+            report.notes.push(format!(
+                "Excluded {} voxels with non-finite signals or fits from DTI. Drift uses voxels finite across all b0 volumes.",
+                flip.evidence.n_nonfinite
+            ));
+        }
+        if flip.evidence.inconclusive {
+            report.notes.push(
+                "Inconclusive orientation: zero coherence or tied conventions. Repair disabled."
+                    .into(),
+            );
+        }
+    }
+    note_low_mask_fa(report)
 }
 
 /// Full audit: scheme QC plus flip detection and b0 drift when an image is given.
 pub fn audit(
     table: &GradientTable,
-    data: Option<&ArrayD<f32>>,
+    data: Option<&ndarray::ArrayD<f32>>,
+    mask: Option<&[bool]>,
+    inputs: Vec<InputFile>,
+    options: AuditOptions,
+) -> Result<Report> {
+    audit_image(table, data.map(|d| d as &dyn Dwi), mask, inputs, options)
+}
+
+pub(crate) fn audit_image(
+    table: &GradientTable,
+    data: Option<&dyn Dwi>,
     mask: Option<&[bool]>,
     inputs: Vec<InputFile>,
     options: AuditOptions,
@@ -101,7 +314,7 @@ pub fn audit(
 
 pub fn audit_with_glyphs(
     table: &GradientTable,
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     mask: Option<&[bool]>,
     inputs: Vec<InputFile>,
     options: AuditOptions,
@@ -110,49 +323,77 @@ pub fn audit_with_glyphs(
     Ok((withhold_correction(report), glyphs))
 }
 
-fn withhold_correction(report: Report) -> Report {
-    if report
-        .flip
-        .as_ref()
-        .is_some_and(|flip| flip.decision != Decision::Pass)
-    {
+fn withhold_correction(mut report: Report) -> Report {
+    let Some(flip) = &report.flip else {
+        return report;
+    };
+    let reason = if flip.evidence.handedness_conflict {
+        WriteOutcome::HandednessConflict
+    } else if flip.evidence.amplitude_blocked {
+        WriteOutcome::AmplitudeBlocked
+    } else if flip.evidence.inconclusive {
+        WriteOutcome::InsufficientEvidence
+    } else if flip.decision == Decision::Pass {
+        WriteOutcome::NotNeeded
+    } else {
+        WriteOutcome::ConsentRequired
+    };
+    if let Some(checks) = &mut report.checks {
+        checks.repair_write = Check::Executed(reason);
+    }
+    if flip.decision == Decision::Pass {
+        return report;
+    }
+    if flip.evidence.inconclusive || flip.evidence.handedness_conflict {
+        report.with_status(Status::Warn)
+    } else if flip.evidence.amplitude_blocked {
+        report.with_status(Status::Warn).with_note(
+            "repair withheld: non-unit gradient norms must be resolved before \
+             applying an orientation repair.",
+        )
+    } else {
         report.with_status(Status::Warn).with_note(
             "repair withheld: --apply-repair is required to authorize writing; \
              verify volume-to-gradient pairing before applying a global correction.",
         )
-    } else {
-        report
     }
 }
 
 fn audit_report(
     table: &GradientTable,
-    data: Option<&ArrayD<f32>>,
+    data: Option<&dyn Dwi>,
     mask: Option<&[bool]>,
     inputs: Vec<InputFile>,
     options: AuditOptions,
 ) -> Result<Report> {
-    let mut report = scheme_report(table, inputs, options);
+    options.validate_inputs(table, &inputs)?;
+    let mut report = scheme_report(table, inputs, options)?;
     if let Some(data) = data {
         check_dwi_inputs(table, data, mask)?;
-        report = report.with_b0_drift(compute_drift(data, table, mask, options.shell));
-        report = note_low_mask_fa(report.with_flip(run_flip(data, table, mask, options)?));
+        crate::signal::assess(&mut report, data, mask);
+        report = report.with_b0_drift(compute_drift(data, table, mask, options.flip.shell)?);
+        report = image_notes(
+            report.with_flip(run_flip(data, table, mask, options)?),
+            options,
+        );
     }
     scheme_qc::apply(report, options.strict)
 }
 
 fn audit_report_with_glyphs(
     table: &GradientTable,
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     mask: Option<&[bool]>,
     inputs: Vec<InputFile>,
     options: AuditOptions,
 ) -> Result<(Report, GlyphData)> {
+    options.validate_inputs(table, &inputs)?;
     check_dwi_inputs(table, data, mask)?;
-    let mut report = scheme_report(table, inputs, options);
-    report = report.with_b0_drift(compute_drift(data, table, mask, options.shell));
+    let mut report = scheme_report(table, inputs, options)?;
+    crate::signal::assess(&mut report, data, mask);
+    report = report.with_b0_drift(compute_drift(data, table, mask, options.flip.shell)?);
     let (flip, glyphs) = run_flip_with_glyphs(data, table, mask, options)?;
-    report = note_low_mask_fa(report.with_flip(flip));
+    report = image_notes(report.with_flip(flip), options);
     Ok((scheme_qc::apply(report, options.strict)?, glyphs))
 }
 
@@ -164,16 +405,18 @@ fn audit_report_with_glyphs(
 /// for the read-side decode/convert split.
 pub fn audit_timed(
     table: &GradientTable,
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     mask: Option<&[bool]>,
     inputs: Vec<InputFile>,
     options: AuditOptions,
 ) -> Result<(Report, DetectTimings)> {
+    options.validate_inputs(table, &inputs)?;
     check_dwi_inputs(table, data, mask)?;
-    let mut report = scheme_report(table, inputs, options);
-    report = report.with_b0_drift(compute_drift(data, table, mask, options.shell));
+    let mut report = scheme_report(table, inputs, options)?;
+    crate::signal::assess(&mut report, data, mask);
+    report = report.with_b0_drift(compute_drift(data, table, mask, options.flip.shell)?);
     let (flip, timings) = run_flip_timed(data, table, mask, options)?;
-    report = note_low_mask_fa(report.with_flip(flip));
+    report = image_notes(report.with_flip(flip), options);
     Ok((
         withhold_correction(scheme_qc::apply(report, options.strict)?),
         timings,
@@ -182,16 +425,18 @@ pub fn audit_timed(
 
 pub fn audit_timed_with_glyphs(
     table: &GradientTable,
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     mask: Option<&[bool]>,
     inputs: Vec<InputFile>,
     options: AuditOptions,
 ) -> Result<(Report, DetectTimings, GlyphData)> {
+    options.validate_inputs(table, &inputs)?;
     check_dwi_inputs(table, data, mask)?;
-    let mut report = scheme_report(table, inputs, options);
-    report = report.with_b0_drift(compute_drift(data, table, mask, options.shell));
+    let mut report = scheme_report(table, inputs, options)?;
+    crate::signal::assess(&mut report, data, mask);
+    report = report.with_b0_drift(compute_drift(data, table, mask, options.flip.shell)?);
     let (flip, timings, glyphs) = run_flip_timed_with_glyphs(data, table, mask, options)?;
-    report = note_low_mask_fa(report.with_flip(flip));
+    report = image_notes(report.with_flip(flip), options);
     Ok((
         withhold_correction(scheme_qc::apply(report, options.strict)?),
         timings,
@@ -202,32 +447,35 @@ pub fn audit_timed_with_glyphs(
 /// Flip detection only (requires an image): a lean scheme + flip report.
 pub fn detect(
     table: &GradientTable,
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     mask: Option<&[bool]>,
     inputs: Vec<InputFile>,
     options: AuditOptions,
 ) -> Result<Report> {
+    options.validate_inputs(table, &inputs)?;
     check_dwi_inputs(table, data, mask)?;
-    Ok(note_low_mask_fa(
+    Ok(image_notes(
         Report::new(SchemeTable::from_table(table))
             .with_inputs(inputs)
             .with_flip(run_flip(data, table, mask, options)?),
+        options,
     ))
 }
 
 pub fn detect_with_glyphs(
     table: &GradientTable,
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     mask: Option<&[bool]>,
     inputs: Vec<InputFile>,
     options: AuditOptions,
 ) -> Result<(Report, GlyphData)> {
+    options.validate_inputs(table, &inputs)?;
     check_dwi_inputs(table, data, mask)?;
     let (flip, glyphs) = run_flip_with_glyphs(data, table, mask, options)?;
     let report = Report::new(SchemeTable::from_table(table))
         .with_inputs(inputs)
         .with_flip(flip);
-    Ok((note_low_mask_fa(report), glyphs))
+    Ok((image_notes(report, options), glyphs))
 }
 
 #[derive(Debug, Default)]
@@ -323,63 +571,155 @@ pub struct RepairOutput {
 /// `apply_repair` authorizes writing. Dry runs need no write consent and exit WARN.
 pub fn audit_requested(
     table: &GradientTable,
-    data: Option<&ArrayD<f32>>,
+    data: Option<&ndarray::ArrayD<f32>>,
     mask: Option<&[bool]>,
     inputs: Vec<InputFile>,
     options: AuditOptions,
     spec: Option<&RepairSpec>,
 ) -> Result<RepairOutput> {
-    let report = audit_report(table, data, mask, inputs.clone(), options)?;
-    match spec {
-        Some(spec) => repair_from_report(table, report, inputs, options, spec),
-        None => Ok(RepairOutput::passthrough(withhold_correction(report))),
-    }
+    audit_requested_to(
+        table,
+        data.map(|d| d as &dyn Dwi),
+        mask,
+        inputs,
+        options,
+        spec,
+        &Destinations::default(),
+    )
+}
+
+pub fn audit_requested_to(
+    table: &GradientTable,
+    data: Option<&dyn Dwi>,
+    mask: Option<&[bool]>,
+    inputs: Vec<InputFile>,
+    options: AuditOptions,
+    spec: Option<&RepairSpec>,
+    destinations: &Destinations,
+) -> Result<RepairOutput> {
+    reject_experimental_repair(options, spec)?;
+    let report = audit_report(table, data, mask, inputs, options)?;
+    finish_audit(table, report, options, spec, destinations)
 }
 
 pub fn audit_requested_with_glyphs(
     table: &GradientTable,
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     mask: Option<&[bool]>,
     inputs: Vec<InputFile>,
     options: AuditOptions,
     spec: Option<&RepairSpec>,
 ) -> Result<(RepairOutput, GlyphData)> {
-    let (report, glyphs) = audit_report_with_glyphs(table, data, mask, inputs.clone(), options)?;
-    let output = match spec {
-        Some(spec) => repair_from_report(table, report, inputs, options, spec)?,
+    audit_requested_with_glyphs_to(
+        table,
+        data,
+        mask,
+        inputs,
+        options,
+        spec,
+        &Destinations::default(),
+    )
+}
+
+pub fn audit_requested_with_glyphs_to(
+    table: &GradientTable,
+    data: &dyn Dwi,
+    mask: Option<&[bool]>,
+    inputs: Vec<InputFile>,
+    options: AuditOptions,
+    spec: Option<&RepairSpec>,
+    destinations: &Destinations,
+) -> Result<(RepairOutput, GlyphData)> {
+    reject_experimental_repair(options, spec)?;
+    let (report, glyphs) = audit_report_with_glyphs(table, data, mask, inputs, options)?;
+    let output = finish_audit(table, report, options, spec, destinations)?;
+    Ok((output, glyphs))
+}
+
+fn reject_experimental_repair(options: AuditOptions, spec: Option<&RepairSpec>) -> Result<()> {
+    if spec.is_some() && options.flip.step_axes.is_some() {
+        return Err(Error::InvalidRepairRequest(
+            "repair disabled for experimental physical stepping".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn finish_audit(
+    table: &GradientTable,
+    report: Report,
+    options: AuditOptions,
+    spec: Option<&RepairSpec>,
+    destinations: &Destinations,
+) -> Result<RepairOutput> {
+    let mut report = report;
+    report.image = destinations.image.clone();
+    let mut plan = Plan::new(&report.inputs);
+    let mut output = match spec {
+        Some(spec) => repair_from_report(table, report, &mut plan, options, spec)?,
         None => RepairOutput::passthrough(withhold_correction(report)),
     };
-    Ok((output, glyphs))
+    output.backups = destinations.emit(&output.report, plan)?;
+    Ok(output)
 }
 
 fn repair_from_report(
     table: &GradientTable,
     mut report: Report,
-    inputs: Vec<InputFile>,
+    plan: &mut Plan,
     options: AuditOptions,
     spec: &RepairSpec,
 ) -> Result<RepairOutput> {
+    if options.flip.step_axes.is_some() {
+        return Err(Error::InvalidRepairRequest(
+            "repair disabled for experimental physical stepping".into(),
+        ));
+    }
     if spec.frame.is_some_and(|f| f.divergent) {
         report = note_divergent_frames(report);
+    }
+    let handedness_conflict =
+        options.handedness_conflict || spec.frame.is_some_and(|f| f.handedness_conflict);
+    if handedness_conflict {
+        if !spec.dry_run && spec.apply_repair {
+            return Err(Error::InvalidRepairRequest(
+                "sform and qform disagree on handedness: repair disabled".into(),
+            ));
+        }
+        let mut report = withhold_correction(report);
+        report.record_write(WriteOutcome::HandednessConflict);
+        return Ok(RepairOutput::passthrough(report));
     }
     let Some(flip) = report.flip.clone() else {
         return Ok(RepairOutput::passthrough(report));
     };
+    if flip.evidence.amplitude_blocked {
+        return Ok(RepairOutput::passthrough(withhold_correction(report)));
+    }
     if !spec.apply_repair && !spec.dry_run && flip.decision != Decision::Pass {
         return Ok(RepairOutput::passthrough(withhold_correction(report)));
     }
-    let rep = match Repair::from_flip(table, &flip) {
-        Some(rep) => rep,
-        None if spec.force_repair && flip.decision == Decision::Warn => {
-            match Repair::force_from_best(table, &flip) {
-                Some(rep) => rep,
-                None => return Ok(RepairOutput::passthrough(report)),
-            }
-        }
-        None => return Ok(RepairOutput::passthrough(report)),
+    let force_warn = spec.force_repair && flip.decision == Decision::Warn;
+    let repair = if force_warn {
+        Repair::force_from_best(table, &flip)
+    } else {
+        Repair::from_flip(table, &flip)
+    };
+    let Some(rep) = repair else {
+        report.record_write(if flip.evidence.inconclusive {
+            WriteOutcome::InsufficientEvidence
+        } else if flip.decision == Decision::Pass {
+            WriteOutcome::NotNeeded
+        } else if force_warn {
+            WriteOutcome::Identity
+        } else {
+            WriteOutcome::ForceRequired
+        });
+        return Ok(RepairOutput::passthrough(report));
     };
 
     if spec.dry_run {
+        report.record_write(WriteOutcome::DryRun);
         let info = RepairInfo {
             matrix: rep.matrix,
             label: rep.label.clone(),
@@ -400,44 +740,39 @@ fn repair_from_report(
     if flip.decision == Decision::Warn {
         report.notes.push(format!(
             "repair force-applied on a WARN decision (--force-repair); margin \
-             {:.2}% is below the {:.0}% auto-repair threshold — verify the result.",
+             {:.2}% is below the {}% auto-repair threshold — verify the result.",
             flip.relative_margin * 100.0,
-            options.flip.margin_threshold * 100.0
+            crate::report::format_percent(options.flip.margin_threshold)
         ));
     }
-    let mut outputs = Vec::new();
-    let mut backups = Vec::new();
-    push_backup(&mut backups, prepare_output(&spec.bvec, spec.in_place)?);
-    push_backup(&mut backups, prepare_output(&spec.bval, spec.in_place)?);
-    fsl::write(
+    let outputs = plan.gradients(
         &spec.bvec,
         &spec.bval,
-        &emit_table(&rep.table, spec.frame.as_ref(), FrameMaps::to_fsl),
-    )?;
-    outputs.push(path_str(&spec.bvec));
-    outputs.push(path_str(&spec.bval));
-    if let Some(grad) = &spec.mrtrix {
-        push_backup(&mut backups, prepare_output(grad, spec.in_place)?);
-        mrtrix::write(
-            grad,
-            &emit_table(&rep.table, spec.frame.as_ref(), FrameMaps::to_world),
-        )?;
-        outputs.push(path_str(grad));
-    }
+        spec.mrtrix.as_deref(),
+        spec.in_place,
+        &rep.table,
+        spec.frame.as_ref(),
+    );
 
     let info = RepairInfo {
         matrix: rep.matrix,
         label: rep.label.clone(),
         outputs: outputs.clone(),
     };
+    report.record_write(if force_warn {
+        WriteOutcome::Forced
+    } else {
+        WriteOutcome::Applied
+    });
     let report = report.with_repair(info);
     if let Some(path) = &spec.provenance {
-        write_provenance(path, &report, &flip, inputs, outputs, spec)?;
+        let prov = repair_provenance(&report, &flip, report.inputs.clone(), outputs, spec);
+        plan.add(path, serde_json::to_vec_pretty(&prov)?, Policy::Refresh);
     }
     Ok(RepairOutput {
         report,
         repaired: Some(rep.table),
-        backups,
+        backups: Vec::new(),
     })
 }
 
@@ -451,15 +786,93 @@ impl RepairOutput {
     }
 }
 
-/// Where an opt-in `recompute-bval` run writes its recovered tables.
-#[derive(Debug, Clone)]
-pub struct RecomputeSpec {
-    pub bvec: PathBuf,
-    pub bval: PathBuf,
-    pub mrtrix: Option<PathBuf>,
+/// Request parameters for `recompute-bval` shared by both front-ends.
+#[derive(Debug, Default)]
+pub struct RecomputeRequest {
+    pub out_bvec: Option<PathBuf>,
+    pub out_bval: Option<PathBuf>,
+    pub out_grad: Option<PathBuf>,
+    pub dwi: Option<PathBuf>,
     pub provenance: Option<PathBuf>,
     pub dry_run: bool,
     pub in_place: bool,
+}
+
+/// Where an opt-in `recompute-bval` run writes its recovered tables.
+#[derive(Debug, Clone)]
+pub struct RecomputeSpec {
+    pub route: RecoveryRoute,
+    pub provenance: Option<PathBuf>,
+    pub dry_run: bool,
+    pub in_place: bool,
+    pub frame: Option<FrameMaps>,
+    pub dwi: Option<PathBuf>,
+}
+
+/// Resolve frame maps for `recompute-bval` from a NIfTI header alone (no DWI
+/// payload read and no flip detection).
+pub fn resolve_recompute_frame(
+    dwi: Option<&std::path::Path>,
+    frame: GradientFrame,
+    table: &GradientTable,
+    route: &RecoveryRoute,
+) -> Result<Option<FrameMaps>> {
+    let Some(path) = dwi else {
+        if route.crosses_frame() {
+            return Err(Error::InvalidRepairRequest(
+                "recompute-bval cannot convert frames without image geometry; \
+                 pass --dwi for header-based conversion"
+                    .into(),
+            ));
+        }
+        return Ok(None);
+    };
+    let info = crate::volume::read_header(path)?;
+    if info.shape.len() < 3 || info.shape.len() > 4 || info.shape.contains(&0) {
+        return Err(Error::InvalidParameter(format!(
+            "recompute-bval --dwi must be a non-empty 3-D or 4-D image, got shape {:?}",
+            info.shape
+        )));
+    }
+    if info.shape.len() == 4 && info.num_volumes > 1 {
+        check_volume_count(table, Some(info.num_volumes))?;
+    }
+    let maps = FrameMaps::resolve(frame, &info);
+    if route.crosses_frame() && maps.handedness_conflict {
+        return Err(Error::InvalidRepairRequest(
+            "sform and qform disagree on handedness: cross-format conversion disabled".into(),
+        ));
+    }
+    Ok(Some(maps))
+}
+
+/// Validate options, read gradients, resolve optional header-only geometry, and
+/// run `recompute-bval` through one shared core entry point.
+pub fn recompute_from_source(
+    source: Source<'_>,
+    shell: ShellConfig,
+    request: RecomputeRequest,
+) -> Result<RecomputeOutput> {
+    let route = source.recovery_route(
+        request.out_bvec,
+        request.out_bval,
+        request.out_grad,
+        request.dwi.is_some(),
+        request.in_place,
+    )?;
+    shell.validate()?;
+    let (table, inputs) = source.read()?;
+    validate_table(&table, &inputs, shell.b0_threshold)?;
+    let frame = resolve_recompute_frame(request.dwi.as_deref(), source.frame(), &table, &route)?;
+    let spec = RecomputeSpec {
+        route,
+        provenance: request.provenance,
+        dry_run: request.dry_run,
+        in_place: request.in_place,
+        frame,
+        dwi: request.dwi,
+    };
+    recompute_bval(&table, inputs, shell, &spec)
 }
 
 /// Result of a `recompute-bval` run: the summary plus the recovered table.
@@ -474,72 +887,160 @@ pub struct RecomputeOutput {
 ///
 /// Opt-in only — never reached from `audit`, which keeps the trust-bval
 /// contract. Computes `b_i = b_nominal·(|g_i|/max)²`, writes the corrected
-/// tables (honoring `dry_run`/`in_place`) and an optional provenance log, and
-/// returns a before/after shell summary.
+/// tables (honoring `dry_run`/`in_place` and header-derived `FrameMaps` for
+/// cross-format emission) and an optional provenance log, and returns a
+/// before/after shell summary.
 pub fn recompute_bval(
     table: &GradientTable,
     inputs: Vec<InputFile>,
     shell: ShellConfig,
     spec: &RecomputeSpec,
 ) -> Result<RecomputeOutput> {
+    shell.validate()?;
+    validate_table(table, &inputs, shell.b0_threshold)?;
+    let expected_frame = match spec.route {
+        RecoveryRoute::FslToFsl(..) | RecoveryRoute::FslToWorld { .. } => GradientFrame::Fsl,
+        RecoveryRoute::WorldToWorld(_) | RecoveryRoute::WorldToFsl { .. } => GradientFrame::World,
+    };
+    if let Some(frame) = spec.frame {
+        if frame.input() != expected_frame {
+            return Err(Error::InvalidRepairRequest(
+                "recompute-bval frame map does not match input gradient format".into(),
+            ));
+        }
+        if spec.route.crosses_frame() && frame.handedness_conflict {
+            return Err(Error::InvalidRepairRequest(
+                "sform and qform disagree on handedness: cross-format conversion disabled".into(),
+            ));
+        }
+    } else if spec.route.crosses_frame() {
+        return Err(Error::InvalidRepairRequest(
+            "recompute-bval cannot convert frames without image geometry".into(),
+        ));
+    }
+    let shells = detect_shells(&table.bvals, shell);
+    let mut notes = Vec::new();
+    if shells.iter().filter(|s| !s.is_b0).count() > 1 {
+        let message = "ambiguous multishell input: recompute-bval requires one nominal DWI shell; only --dry-run is allowed";
+        if !spec.dry_run {
+            return Err(Error::InvalidRepairRequest(message.into()));
+        }
+        notes.push(message.into());
+    }
     let (recovered, b_nominal, max_norm) = table.recover_bvals(shell.b0_threshold)?;
-    let before = shell_counts(&table.bvals, shell);
-    let after = shell_counts(&recovered.bvals, shell);
+    let stats = table.norm_stats(shell.b0_threshold, scheme_qc::DEFAULT_NORM_TOLERANCE);
+    let evidence = if stats.non_unit_count == 0 {
+        "Directions are near unit length; norms provide little evidence for amplitude encoding."
+    } else if stats.non_unit_fraction > scheme_qc::AMPLITUDE_ENCODING_FRACTION
+        && max_norm - stats.norm_min > 1e-3 * max_norm
+    {
+        "Variable non-unit norms are consistent with amplitude encoding but do not prove it."
+    } else {
+        "Non-unit norms alone do not establish amplitude encoding."
+    };
+    notes.push(evidence.into());
+    notes.push("Recovery assumes the maximum norm represents the nominal b-value.".into());
+    if spec.route.crosses_frame() && spec.frame.is_some_and(|f| f.divergent) {
+        notes.push(DIVERGENT_FRAMES_NOTE.into());
+    }
+    let new_b0_count = table
+        .bvals
+        .iter()
+        .zip(&recovered.bvals)
+        .filter(|&(&b, &r)| b > shell.b0_threshold && r <= shell.b0_threshold)
+        .count();
     let (b_min, b_max) = nonb0_range(&recovered.bvals, shell.b0_threshold);
-
+    let mut summary = BvalRecoverySummary {
+        b_nominal,
+        max_norm,
+        b_min,
+        b_max,
+        before: shell_counts(shells),
+        after: shell_counts(detect_shells(&recovered.bvals, shell)),
+        new_b0_count,
+        notes,
+        outputs: Vec::new(),
+    };
     if spec.dry_run {
         return Ok(RecomputeOutput {
-            summary: BvalRecoverySummary {
-                b_nominal,
-                max_norm,
-                b_min,
-                b_max,
-                before,
-                after,
-                outputs: Vec::new(),
-            },
+            summary,
             table: recovered,
             backups: Vec::new(),
         });
     }
 
-    let mut outputs = Vec::new();
-    let mut backups = Vec::new();
-    push_backup(&mut backups, prepare_output(&spec.bvec, spec.in_place)?);
-    push_backup(&mut backups, prepare_output(&spec.bval, spec.in_place)?);
-    fsl::write(&spec.bvec, &spec.bval, &recovered)?;
-    outputs.push(path_str(&spec.bvec));
-    outputs.push(path_str(&spec.bval));
-    if let Some(grad) = &spec.mrtrix {
-        push_backup(&mut backups, prepare_output(grad, spec.in_place)?);
-        mrtrix::write(grad, &recovered)?;
-        outputs.push(path_str(grad));
+    let mut plan = Plan::new(&inputs);
+    if let Some(dwi) = &spec.dwi {
+        plan.protect([dwi.clone()]);
     }
+    let (outputs, emitted_fsl, emitted_mrtrix) = match &spec.route {
+        RecoveryRoute::FslToFsl(bvec, bval) => (
+            plan.gradients(bvec, bval, None, spec.in_place, &recovered, None),
+            true,
+            false,
+        ),
+        RecoveryRoute::WorldToWorld(path) => {
+            let policy = if spec.in_place {
+                Policy::Backup(Some(0))
+            } else {
+                Policy::Create
+            };
+            plan.add(path, mrtrix::encode(&recovered), policy);
+            (vec![path_str(path)], false, true)
+        }
+        RecoveryRoute::FslToWorld { fsl, world } => {
+            let frame = spec.frame.as_ref();
+            match fsl {
+                Some((bvec, bval)) => (
+                    plan.gradients(bvec, bval, Some(world), spec.in_place, &recovered, frame),
+                    true,
+                    true,
+                ),
+                None => {
+                    let bytes = mrtrix::encode(&emit_table(&recovered, frame, FrameMaps::to_world));
+                    plan.add(world, bytes, Policy::Create);
+                    (vec![path_str(world)], false, true)
+                }
+            }
+        }
+        RecoveryRoute::WorldToFsl {
+            fsl: (bvec, bval),
+            world,
+        } => (
+            plan.gradients(
+                bvec,
+                bval,
+                world.as_deref(),
+                spec.in_place,
+                &recovered,
+                spec.frame.as_ref(),
+            ),
+            true,
+            world.is_some(),
+        ),
+    };
+    summary.outputs = outputs;
     if let Some(path) = &spec.provenance {
-        let mut prov = Provenance::new(inputs).with_outputs(outputs.clone());
+        let mut prov = Provenance::new(inputs).with_outputs(summary.outputs.clone());
         prov.notes.push(format!(
-            "recompute-bval: recovered b-values from amplitude-encoded bvecs \
-             (b_nominal={b_nominal:.0}, max |g|={max_norm:.4}); directions unit-normalized."
+            "recompute-bval: b_nominal={b_nominal}, max |g|={max_norm}, newly classified b0={new_b0_count}."
         ));
-        provenance::write(path, &prov)?;
+        prov.notes.extend(summary.notes.iter().cloned());
+        if let Some(frame) = &spec.frame {
+            prov = prov.with_frame(frame_provenance_for(frame, emitted_fsl, emitted_mrtrix));
+        }
+        plan.add(path, serde_json::to_vec_pretty(&prov)?, Policy::Refresh);
     }
+    let backups = plan.commit()?;
     Ok(RecomputeOutput {
-        summary: BvalRecoverySummary {
-            b_nominal,
-            max_norm,
-            b_min,
-            b_max,
-            before,
-            after,
-            outputs,
-        },
+        summary,
         table: recovered,
         backups,
     })
 }
 
-fn shell_counts(bvals: &[f64], config: ShellConfig) -> Vec<ShellCount> {
-    detect_shells(bvals, config)
+fn shell_counts(shells: Vec<Shell>) -> Vec<ShellCount> {
+    shells
         .into_iter()
         .map(|s| ShellCount {
             nominal_b: s.nominal_b,
@@ -565,14 +1066,14 @@ fn nonb0_range(bvals: &[f64], b0_threshold: f64) -> (f64, f64) {
 }
 
 fn run_flip(
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     table: &GradientTable,
     mask: Option<&[bool]>,
     options: AuditOptions,
 ) -> Result<FlipResult> {
     match options.working_shell {
         Some(target) => {
-            let shell = pick_shell(table, options.shell, target)?;
+            let shell = pick_shell(table, options.flip.shell, target)?;
             detect_flip_on_shell(data, table, mask, &shell, options.flip)
         }
         None => detect_flip(data, table, mask, options.flip),
@@ -580,14 +1081,14 @@ fn run_flip(
 }
 
 fn run_flip_timed(
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     table: &GradientTable,
     mask: Option<&[bool]>,
     options: AuditOptions,
 ) -> Result<(FlipResult, DetectTimings)> {
     match options.working_shell {
         Some(target) => {
-            let shell = pick_shell(table, options.shell, target)?;
+            let shell = pick_shell(table, options.flip.shell, target)?;
             detect_flip_on_shell_timed(data, table, mask, &shell, options.flip)
         }
         None => detect_flip_timed(data, table, mask, options.flip),
@@ -595,14 +1096,14 @@ fn run_flip_timed(
 }
 
 fn run_flip_with_glyphs(
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     table: &GradientTable,
     mask: Option<&[bool]>,
     options: AuditOptions,
 ) -> Result<(FlipResult, GlyphData)> {
     match options.working_shell {
         Some(target) => {
-            let shell = pick_shell(table, options.shell, target)?;
+            let shell = pick_shell(table, options.flip.shell, target)?;
             detect_flip_on_shell_with_glyphs(data, table, mask, &shell, options.flip)
         }
         None => detect_flip_with_glyphs(data, table, mask, options.flip),
@@ -610,18 +1111,58 @@ fn run_flip_with_glyphs(
 }
 
 fn run_flip_timed_with_glyphs(
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     table: &GradientTable,
     mask: Option<&[bool]>,
     options: AuditOptions,
 ) -> Result<(FlipResult, DetectTimings, GlyphData)> {
     match options.working_shell {
         Some(target) => {
-            let shell = pick_shell(table, options.shell, target)?;
+            let shell = pick_shell(table, options.flip.shell, target)?;
             detect_flip_on_shell_timed_with_glyphs(data, table, mask, &shell, options.flip)
         }
         None => detect_flip_timed_with_glyphs(data, table, mask, options.flip),
     }
+}
+
+pub fn read_dwi(
+    path: impl AsRef<std::path::Path>,
+    table: &GradientTable,
+    options: AuditOptions,
+) -> Result<(LoadedDwi, VolumeInfo, ReadTimings)> {
+    load_dwi(path.as_ref(), table, options, true)
+}
+
+pub fn read_detection_dwi(
+    path: impl AsRef<std::path::Path>,
+    table: &GradientTable,
+    options: AuditOptions,
+) -> Result<(LoadedDwi, VolumeInfo, ReadTimings)> {
+    load_dwi(path.as_ref(), table, options, false)
+}
+
+fn load_dwi(
+    path: &std::path::Path,
+    table: &GradientTable,
+    options: AuditOptions,
+    sample: bool,
+) -> Result<(LoadedDwi, VolumeInfo, ReadTimings)> {
+    options.validate()?;
+    table.validate(
+        "gradient table",
+        "gradient table",
+        Some(options.flip.shell.b0_threshold),
+    )?;
+    crate::volume::read_selected(path, table, sample, || {
+        let config = options.flip.shell;
+        let shell = match options.working_shell {
+            Some(target) => pick_shell(table, config, target)?,
+            None => crate::flip::select_working_shell(table, config).ok_or(Error::NoUsableShell)?,
+        };
+        let mut indices = table.b0_indices(config.b0_threshold);
+        indices.extend(shell.indices);
+        Ok(indices)
+    })
 }
 
 fn pick_shell(table: &GradientTable, config: ShellConfig, target_b: f64) -> Result<Shell> {
@@ -637,14 +1178,14 @@ fn pick_shell(table: &GradientTable, config: ShellConfig, target_b: f64) -> Resu
 }
 
 fn compute_drift(
-    data: &ArrayD<f32>,
+    data: &dyn Dwi,
     table: &GradientTable,
     mask: Option<&[bool]>,
     shell: ShellConfig,
-) -> B0Drift {
+) -> Result<B0Drift> {
     let indices = table.b0_indices(shell.b0_threshold);
-    let signal = mean_for_volumes(data, &indices, mask);
-    b0_drift(&indices, &signal)
+    let signal = mean_for_volumes(data.array(), &data.slots(&indices)?, mask)?;
+    Ok(b0_drift(&indices, &signal))
 }
 
 /// Guard the gradient↔volume and mask↔grid invariants at the IO boundary.
@@ -652,46 +1193,18 @@ fn compute_drift(
 /// A typed error here replaces the out-of-bounds panic (or, for an oversized
 /// mask, the silently misaligned coherence index) that an unchecked mismatch
 /// would otherwise trigger inside the per-voxel fit and the b0-drift mean.
-fn check_dwi_inputs(
-    table: &GradientTable,
-    data: &ArrayD<f32>,
-    mask: Option<&[bool]>,
-) -> Result<()> {
-    check_volume_count(table, Some(num_volumes(data)))?;
-    if let Some(m) = mask {
-        let expected = spatial_voxels(data);
-        if m.len() != expected {
-            return Err(Error::MaskShapeMismatch {
-                mask: m.len(),
-                expected,
-            });
-        }
-    }
-    Ok(())
+fn check_dwi_inputs(table: &GradientTable, data: &dyn Dwi, mask: Option<&[bool]>) -> Result<()> {
+    crate::volume::dwi_shape(data.array(), mask)?;
+    check_volume_count(table, Some(data.source_count()))
 }
 
-/// Volumes available for indexing in a DWI array (`1` for sub-4-D data).
-fn num_volumes(data: &ArrayD<f32>) -> usize {
-    if data.ndim() >= 4 {
-        data.shape()[3]
-    } else {
-        1
-    }
-}
-
-/// Spatial voxel count `nx·ny·nz` of a DWI array — the expected mask length.
-fn spatial_voxels(data: &ArrayD<f32>) -> usize {
-    data.shape().iter().take(3).product()
-}
-
-fn write_provenance(
-    path: &PathBuf,
+fn repair_provenance(
     report: &Report,
     flip: &FlipResult,
     inputs: Vec<InputFile>,
     outputs: Vec<String>,
     spec: &RepairSpec,
-) -> Result<()> {
+) -> Provenance {
     let mut prov = Provenance::new(inputs);
     if let (Some(shells), Some(angular)) = (report.shells.clone(), report.angular.clone()) {
         prov = prov.with_metrics(shells, angular);
@@ -701,11 +1214,12 @@ fn write_provenance(
         prov.applied_transform = Some(repair.matrix);
         prov.applied_label = Some(repair.label.clone());
     }
+    prov.image = report.image.clone();
     prov.notes = report.notes.clone();
     if let Some(frame) = &spec.frame {
         prov = prov.with_frame(frame_provenance(frame, spec.mrtrix.is_some()));
     }
-    provenance::write(path, &prov)
+    prov
 }
 
 /// Re-express the corrected (input-frame) table into a target stored frame.
@@ -721,39 +1235,50 @@ fn emit_table(
     }
 }
 
-fn frame_provenance(frame: &FrameMaps, emitted_mrtrix: bool) -> FrameProvenance {
-    let input_format = match frame.input() {
+fn input_format(frame: GradientFrame) -> &'static str {
+    match frame {
         GradientFrame::Fsl => "fsl",
         GradientFrame::World => "mrtrix",
-    };
+    }
+}
+
+fn frame_provenance(frame: &FrameMaps, emitted_mrtrix: bool) -> FrameProvenance {
+    frame_provenance_for(frame, true, emitted_mrtrix)
+}
+
+fn frame_provenance_for(
+    frame: &FrameMaps,
+    emitted_fsl: bool,
+    emitted_mrtrix: bool,
+) -> FrameProvenance {
     FrameProvenance {
-        input_format: input_format.to_string(),
+        input_format: input_format(frame.input()).into(),
         affine_determinant_sign: frame.determinant_sign,
         rotation: frame.rotation(),
         fsl_voxel_map: frame.fsl_voxel_map(),
         world_voxel_map: frame.world_voxel_map(),
         frames_divergent: frame.divergent,
-        emitted_fsl: true,
+        emitted_fsl,
         emitted_mrtrix,
     }
 }
 
+const DIVERGENT_FRAMES_NOTE: &str =
+    "FSL and world frames diverge for this image (positive affine determinant with a \
+     multi-axis rotation); confirm the gradient is in the frame you intend before \
+     consuming a cross-format output";
+
 /// Advisory when the image's FSL and world frames diverge: a cross-format
 /// hand-off can silently corrupt the table. The verdict is unchanged.
 fn note_divergent_frames(report: Report) -> Report {
-    report.with_note(
-        "FSL and world frames diverge for this image (positive affine determinant with a \
-         multi-axis rotation); confirm the gradient is in the frame you intend before \
-         consuming a cross-format output"
-            .to_string(),
-    )
+    report.with_note(DIVERGENT_FRAMES_NOTE.to_string())
 }
 
 /// Append an advisory note when the coherence mask looks whole-brain (low mean
 /// FA), which weakens flip-detection sensitivity. The verdict is unchanged.
 fn note_low_mask_fa(report: Report) -> Report {
     match &report.flip {
-        Some(flip) if flip.mask_mean_fa > 0.0 && flip.mask_mean_fa < LOW_MASK_FA => {
+        Some(flip) if flip.mask_mean_fa < LOW_MASK_FA => {
             let note = format!(
                 "coherence mask mean FA {:.2} is low (looks whole-brain) — flip-detection \
                  sensitivity is reduced; supply a WM mask (FA-thresholded) for a wider margin",
@@ -765,9 +1290,34 @@ fn note_low_mask_fa(report: Report) -> Report {
     }
 }
 
-fn push_backup(backups: &mut Vec<PathBuf>, backup: Option<PathBuf>) {
-    if let Some(path) = backup {
-        backups.push(path);
+impl Plan {
+    fn gradients(
+        &mut self,
+        bvec: &std::path::Path,
+        bval: &std::path::Path,
+        mrtrix: Option<&std::path::Path>,
+        force: bool,
+        table: &GradientTable,
+        frame: Option<&FrameMaps>,
+    ) -> Vec<String> {
+        let policy = |index| {
+            if force {
+                Policy::Backup(index)
+            } else {
+                Policy::Create
+            }
+        };
+        let (vec, val) = fsl::encode(&emit_table(table, frame, FrameMaps::to_fsl));
+        let world = frame.is_some_and(|maps| matches!(maps.input(), GradientFrame::World));
+        self.add(bvec, vec, policy((!world).then_some(0)));
+        self.add(bval, val, policy((!world).then_some(1)));
+        let mut outputs = vec![path_str(bvec), path_str(bval)];
+        if let Some(path) = mrtrix {
+            let bytes = mrtrix::encode(&emit_table(table, frame, FrameMaps::to_world));
+            self.add(path, bytes, policy(world.then_some(0)));
+            outputs.push(path_str(path));
+        }
+        outputs
     }
 }
 
@@ -785,6 +1335,10 @@ mod tests {
     use nalgebra::{Matrix3, Vector3};
     use ndarray::{Array, ArrayD, IxDyn};
     use tempfile::tempdir;
+
+    mod dwi {
+        include!("../../../tests/dwi.rs");
+    }
 
     fn unit(v: [f64; 3]) -> [f64; 3] {
         let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
@@ -909,6 +1463,7 @@ mod tests {
         FlipResult {
             working_b: 1000.0,
             n_wm_voxels: 10,
+            evidence: Default::default(),
             mask_mean_fa: fa,
             ranking: vec![best.clone()],
             best: best.clone(),
@@ -990,12 +1545,12 @@ mod tests {
         let bvec = dir.path().join("rec.bvec");
         let bval = dir.path().join("rec.bval");
         let spec = RecomputeSpec {
-            bvec: bvec.clone(),
-            bval: bval.clone(),
-            mrtrix: None,
+            route: RecoveryRoute::FslToFsl(bvec.clone(), bval.clone()),
             provenance: None,
             dry_run: false,
             in_place: false,
+            frame: None,
+            dwi: None,
         };
         let out = recompute_bval(
             &amplitude_scheme(),
@@ -1010,6 +1565,39 @@ mod tests {
         let report = inspect(&out.table, Vec::new(), AuditOptions::default()).unwrap();
         assert_eq!(report.status, Status::Pass);
         assert_eq!(report.norm_stats.unwrap().non_unit_count, 0);
+    }
+
+    #[test]
+    fn recompute_bval_uniform_scaled_rounding_is_not_variable_norms() {
+        let table = GradientTable::new(
+            vec![
+                [0.0, 0.0, 0.0],
+                [0.5, 0.0, 0.0],
+                [0.353553, 0.353553, 0.0],
+                [0.0, 0.5, 0.0],
+            ],
+            vec![0.0, 1000.0, 1000.0, 1000.0],
+        )
+        .unwrap();
+        let spec = RecomputeSpec {
+            route: RecoveryRoute::FslToFsl(PathBuf::from("a.bvec"), PathBuf::from("a.bval")),
+            provenance: None,
+            dry_run: true,
+            in_place: false,
+            frame: None,
+            dwi: None,
+        };
+        let out = recompute_bval(&table, Vec::new(), ShellConfig::default(), &spec).unwrap();
+        assert!(out
+            .summary
+            .notes
+            .iter()
+            .any(|n| n.contains("Non-unit norms alone")));
+        assert!(!out
+            .summary
+            .notes
+            .iter()
+            .any(|n| n.contains("Variable non-unit norms")));
     }
 
     #[test]
@@ -1219,6 +1807,8 @@ mod tests {
                 [0.0, 0.0, 0.0, 1.0],
             ],
             num_volumes: 1,
+            source: crate::volume::AffineSource::Sform,
+            handedness_conflict: false,
         }
     }
 

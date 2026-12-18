@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 
+pub(crate) const MIN_DIRECTION_NORM: f64 = 1e-6;
+
 /// A diffusion gradient table: one direction and one b-value per volume.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GradientTable {
@@ -29,13 +31,62 @@ pub struct NormStats {
 impl GradientTable {
     /// Build a table, checking that directions and b-values agree in count.
     pub fn new(directions: Vec<[f64; 3]>, bvals: Vec<f64>) -> Result<Self> {
+        Self::from_source(directions, bvals, "gradient table", "gradient table")
+    }
+
+    pub(crate) fn from_source(
+        directions: Vec<[f64; 3]>,
+        bvals: Vec<f64>,
+        vectors: &str,
+        values: &str,
+    ) -> Result<Self> {
+        let table = Self { directions, bvals };
+        table.validate(vectors, values, None)?;
+        Ok(table)
+    }
+
+    pub(crate) fn validate(
+        &self,
+        vectors: &str,
+        values: &str,
+        threshold: Option<f64>,
+    ) -> Result<()> {
+        let Self { directions, bvals } = self;
         if directions.len() != bvals.len() {
             return Err(Error::GradientCountMismatch {
                 directions: directions.len(),
                 bvals: bvals.len(),
             });
         }
-        Ok(Self { directions, bvals })
+        if self.is_empty() {
+            return Err(Error::Parse {
+                path: values.into(),
+                reason: "empty gradient table".into(),
+            });
+        }
+        for (i, (&d, &b)) in directions.iter().zip(bvals).enumerate() {
+            let invalid = |path: &str, field: &str| Error::Parse {
+                path: path.into(),
+                reason: format!("volume {}: {field}", i + 1),
+            };
+            if !b.is_finite() || b < 0.0 {
+                return Err(invalid(values, "b-value must be finite and non-negative"));
+            }
+            if let Some(axis) = d.iter().position(|x| !x.is_finite()) {
+                return Err(invalid(
+                    vectors,
+                    ["non-finite x", "non-finite y", "non-finite z"][axis],
+                ));
+            }
+            let n = norm(d);
+            if !n.is_finite() {
+                return Err(invalid(vectors, "non-finite direction norm"));
+            }
+            if threshold.is_some_and(|t| b > t) && n <= MIN_DIRECTION_NORM {
+                return Err(invalid(vectors, "DWI direction norm must exceed 1e-6"));
+            }
+        }
+        Ok(())
     }
 
     /// Number of volumes.
@@ -72,7 +123,7 @@ impl GradientTable {
             .zip(&self.bvals)
             .map(|(&d, &b)| {
                 let n = norm(d);
-                if b <= b0_threshold || n < f64::EPSILON {
+                if b <= b0_threshold || n <= MIN_DIRECTION_NORM {
                     [0.0, 0.0, 0.0]
                 } else {
                     [d[0] / n, d[1] / n, d[2] / n]
@@ -135,6 +186,12 @@ impl GradientTable {
     /// non-b0 norm. Returns the corrected table (unit-length directions, rounded
     /// integer b-values) plus `(b_nominal, max_norm)`.
     pub fn recover_bvals(&self, b0_threshold: f64) -> Result<(Self, f64, f64)> {
+        crate::shell::ShellConfig {
+            b0_threshold,
+            ..Default::default()
+        }
+        .validate()?;
+        self.validate("gradient table", "gradient table", Some(b0_threshold))?;
         let mut max_norm = 0.0_f64;
         let mut b_nominal = 0.0_f64;
         for (&d, &b) in self.directions.iter().zip(&self.bvals) {
@@ -143,10 +200,10 @@ impl GradientTable {
                 b_nominal = b_nominal.max(b);
             }
         }
-        if max_norm < f64::EPSILON {
+        if max_norm <= MIN_DIRECTION_NORM {
             return Err(Error::NoUsableShell);
         }
-        let bvals = self
+        let bvals: Vec<_> = self
             .directions
             .iter()
             .zip(&self.bvals)
@@ -159,10 +216,13 @@ impl GradientTable {
                 }
             })
             .collect();
-        let table = Self {
-            directions: self.normalized(b0_threshold).directions,
-            bvals,
-        };
+        let mut directions = self.normalized(b0_threshold).directions;
+        for (d, &b) in directions.iter_mut().zip(&bvals) {
+            if b == 0.0 {
+                *d = [0.0; 3];
+            }
+        }
+        let table = Self { directions, bvals };
         Ok((table, b_nominal, max_norm))
     }
 }

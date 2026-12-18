@@ -23,6 +23,60 @@ class InputFile:
 
 
 @dataclass(frozen=True)
+class ImageFile:
+    identifier: str
+    bytes: int | None
+    sha256: str | None
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> ImageFile:
+        size = d.get("bytes")
+        return cls(
+            identifier=d["identifier"],
+            bytes=None if size is None else int(size),
+            sha256=d.get("sha256"),
+        )
+
+
+@dataclass(frozen=True)
+class ImageContext:
+    dwi: ImageFile
+    mask: ImageFile | None
+    mask_source: str
+    input_format: str
+    affine_source: str
+    affine_determinant_sign: float
+    affine: Matrix
+    shape: list[int]
+    voxel_sizes: Vec3
+    spatial_unit: str
+    step_voxels: float | None
+    margin_threshold: float
+    fa_threshold: float | None
+    step_mm: float | None = None
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> ImageContext:
+        fa = d.get("fa_threshold")
+        return cls(
+            dwi=ImageFile.from_dict(d["dwi"]),
+            mask=_opt(d.get("mask"), ImageFile.from_dict),
+            mask_source=d["mask_source"],
+            input_format=d["input_format"],
+            affine_source=d["affine_source"],
+            affine_determinant_sign=float(d["affine_determinant_sign"]),
+            affine=[[float(c) for c in row] for row in d["affine"]],
+            shape=[int(n) for n in d["shape"]],
+            voxel_sizes=[float(v) for v in d["voxel_sizes"]],
+            spatial_unit=d["spatial_unit"],
+            step_voxels=_opt(d.get("step_voxels"), float),
+            step_mm=_opt(d.get("step_mm"), float),
+            margin_threshold=float(d["margin_threshold"]),
+            fa_threshold=None if fa is None else float(fa),
+        )
+
+
+@dataclass(frozen=True)
 class SchemeTable:
     directions: list[Vec3]
     bvals: list[float]
@@ -136,6 +190,26 @@ class ShellAngular:
     meets_dti_recommended: bool
     meets_csd_minimum: bool
     duplicates: list[DuplicatePair]
+    mean_resultant_length: float | None = None
+    sampling: str | None = None
+    unique_directions: int | None = None
+    l_max: int | None = None
+    sh_condition_number: float | None = None
+
+    @property
+    def angular_detail(self) -> str:
+        fields = []
+        if self.sampling:
+            fields.append(self.sampling)
+        if self.mean_resultant_length is not None:
+            fields.append(f"R = {self.mean_resultant_length:.3f}")
+        if self.unique_directions is not None:
+            fields.append(f"{self.unique_directions} unique axes")
+        if self.l_max is not None:
+            fields.append(f"l_max = {self.l_max}")
+        if self.sh_condition_number is not None:
+            fields.append(f"SH condition = {self.sh_condition_number:.2f}")
+        return ", ".join(fields)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> ShellAngular:
@@ -149,6 +223,11 @@ class ShellAngular:
             meets_dti_recommended=bool(d["meets_dti_recommended"]),
             meets_csd_minimum=bool(d["meets_csd_minimum"]),
             duplicates=[DuplicatePair.from_dict(p) for p in d["duplicates"]],
+            mean_resultant_length=_opt(d.get("mean_resultant_length"), float),
+            sampling=d.get("sampling"),
+            unique_directions=_opt(d.get("unique_directions"), int),
+            l_max=_opt(d.get("l_max"), int),
+            sh_condition_number=_opt(d.get("sh_condition_number"), float),
         )
 
 
@@ -199,12 +278,23 @@ class FlipResult:
     recommended_label: str | None
     mask_mean_fa: float = 0.0
     margin_threshold: float = 0.02
+    n_usable: int | None = None
+    n_nonfinite: int = 0
+    inconclusive: bool = False
+    handedness_conflict: bool = False
+    amplitude_blocked: bool = False
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> FlipResult:
         transform = d.get("recommended_transform")
+        evidence = d.get("evidence", {})
         return cls(
             working_b=float(d["working_b"]),
+            n_usable=evidence.get("n_usable"),
+            n_nonfinite=evidence.get("n_nonfinite", 0),
+            handedness_conflict=evidence.get("handedness_conflict", False),
+            inconclusive=evidence.get("inconclusive", False),
+            amplitude_blocked=evidence.get("amplitude_blocked", False),
             n_wm_voxels=int(d["n_wm_voxels"]),
             mask_mean_fa=float(d.get("mask_mean_fa", 0.0)),
             margin_threshold=float(d.get("margin_threshold", 0.02)),
@@ -263,6 +353,67 @@ class NormStats:
 
 
 @dataclass(frozen=True)
+class Check:
+    state: str
+    outcome: str | None = None
+
+    @property
+    def label(self) -> str:
+        return self.outcome or self.state
+
+
+@dataclass(frozen=True)
+class BidsSources:
+    bvec: str
+    bval: str
+    json: list[str]
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> BidsSources:
+        return cls(
+            bvec=str(d["bvec"]),
+            bval=str(d["bval"]),
+            json=[str(p) for p in d.get("json", [])],
+        )
+
+
+@dataclass(frozen=True)
+class SignalFinding:
+    code: str
+    indices: list[int]
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> SignalFinding:
+        return cls(
+            code=str(d["code"]),
+            indices=[int(i) for i in d.get("indices", [])],
+        )
+
+
+@dataclass(frozen=True)
+class SignalSummary:
+    foreground_samples: int
+    volume_medians: list[float | None]
+    shell_medians: list[float | None]
+    findings: list[SignalFinding]
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SignalSummary:
+        return cls(
+            foreground_samples=int(data["foreground_samples"]),
+            volume_medians=[
+                None if v is None else float(v) for v in data["volume_medians"]
+            ],
+            shell_medians=[
+                None if v is None else float(v) for v in data["shell_medians"]
+            ],
+            findings=[
+                SignalFinding.from_dict(item) for item in data.get("findings", [])
+            ],
+        )
+
+
+@dataclass(frozen=True)
 class Report:
     schema_version: int
     tool: str
@@ -278,6 +429,10 @@ class Report:
     repair: RepairInfo | None = None
     norm_stats: NormStats | None = None
     notes: list[str] = field(default_factory=list)
+    image: ImageContext | None = None
+    checks: dict[str, Check] | None = None
+    signal_bvalue: SignalSummary | None = None
+    bids: BidsSources | None = None
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Report:
@@ -288,6 +443,17 @@ class Report:
             timestamp=d["timestamp"],
             status=d["status"],
             scheme=SchemeTable.from_dict(d["scheme"]),
+            image=_opt(d.get("image"), ImageContext.from_dict),
+            signal_bvalue=_opt(d.get("signal_bvalue"), SignalSummary.from_dict),
+            bids=_opt(d.get("bids"), BidsSources.from_dict),
+            checks=_opt(
+                d.get("checks"),
+                lambda checks: {
+                    name: Check(item["state"], item.get("outcome"))
+                    for name, item in checks.items()
+                    if isinstance(item, dict) and "state" in item
+                },
+            ),
             inputs=[InputFile.from_dict(i) for i in d.get("inputs", [])],
             shells=_opt(d.get("shells"), ShellSummary.from_dict),
             b0_drift=_opt(d.get("b0_drift"), B0Drift.from_dict),
@@ -301,6 +467,27 @@ class Report:
     @classmethod
     def from_json(cls, text: str) -> Report:
         return cls.from_dict(json.loads(text))
+
+
+def figure_slugs(
+    report: Report, with_glyphs: bool, *, glyph_roi: str = "auto"
+) -> list[str]:
+    slugs: list[str] = []
+    if report.shells is not None:
+        slugs.append("shells")
+    if report.scheme.directions:
+        slugs.append("sphere")
+    if report.b0_drift and len(report.b0_drift.indices) > 1:
+        slugs.append("drift")
+    if report.flip:
+        if report.flip.ranking:
+            slugs.append("coherence")
+        slugs.append("margin")
+        if with_glyphs:
+            slugs.append("glyphs")
+            if glyph_roi == "both":
+                slugs.append("glyphs_inferior")
+    return slugs
 
 
 @dataclass(frozen=True)
@@ -317,15 +504,37 @@ def correction_presentation(report: Report) -> CorrectionPresentation | None:
     decision = report.flip.decision
     repair = report.repair
     if decision == "PASS":
-        summary = "PASS — no correction applied."
+        summary = "PASS — no signed axis permutation error detected."
         if report.status == "WARN":
             summary = (
-                "WARN — no gradient correction needed; warning comes from scheme QC."
+                "WARN — scheme QC warning. No signed axis permutation error detected."
             )
         return CorrectionPresentation(
             kind="unchanged",
-            glyph_title="CURRENT TABLE — no correction needed",
+            glyph_title="CURRENT TABLE — no correction applied",
             summary=summary,
+        )
+    if report.flip.inconclusive:
+        return CorrectionPresentation(
+            kind="withheld",
+            glyph_title="INCONCLUSIVE — repair disabled",
+            summary="WARN — zero coherence or tied conventions. Repair disabled.",
+        )
+    if report.flip.handedness_conflict and (repair is None or not repair.outputs):
+        return CorrectionPresentation(
+            kind="withheld",
+            glyph_title="BEST CANDIDATE PREVIEW — repair disabled",
+            summary="Repair disabled because sform and qform disagree on handedness.",
+        )
+    if report.flip.amplitude_blocked and (repair is None or not repair.outputs):
+        return CorrectionPresentation(
+            kind="withheld",
+            glyph_title="BEST CANDIDATE PREVIEW — repair withheld (non-unit norms)",
+            summary=(
+                "WARN — repair withheld because non-unit gradient norms suggest "
+                "amplitude encoding; resolve b-values before applying orientation "
+                "repairs."
+            ),
         )
     if repair is not None and not repair.outputs:
         return CorrectionPresentation(
@@ -380,5 +589,5 @@ def load_report(path: str | Path) -> Report:
     return Report.from_json(Path(path).read_text(encoding="utf-8"))
 
 
-def _opt(value: dict[str, Any] | None, parse: Any) -> Any:
+def _opt(value: Any, parse: Any) -> Any:
     return None if value is None else parse(value)

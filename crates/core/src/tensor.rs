@@ -4,17 +4,15 @@
 //! the principal eigenvector field via the analytic `v1_cand = C · v1` identity
 //! (see `crate::flip`). This is exact only for the log-linear single-shell fit.
 
-use nalgebra::{DMatrix, DVector, Matrix3, SymmetricEigen};
-use ndarray::ArrayD;
+use nalgebra::{DMatrix, Matrix3, SymmetricEigen};
+use ndarray::{ArrayView4, Ix4};
 use rayon::prelude::*;
 
 use crate::error::{Error, Result};
-use crate::gradient::{norm, GradientTable};
+use crate::gradient::{norm, GradientTable, MIN_DIRECTION_NORM};
 
 /// Smallest positive signal used as a floor before taking logs.
 const MIN_POS: f64 = 1e-6;
-/// Singular-value floor for the design-matrix pseudoinverse.
-const PINV_EPS: f64 = 1e-12;
 /// Histogram bins for the Otsu foreground threshold.
 const OTSU_BINS: usize = 256;
 
@@ -49,6 +47,7 @@ pub struct TensorField {
     pub s0: Vec<f64>,
     /// Whether each voxel produced a usable fit.
     pub valid: Vec<bool>,
+    pub n_nonfinite: usize,
 }
 
 impl TensorField {
@@ -96,19 +95,26 @@ impl TensorField {
 /// `data` is a 4-D `[nx, ny, nz, nvol]` DWI array. The fit is parallelized
 /// across voxels with `rayon`.
 pub fn fit_dti(
-    data: &ArrayD<f32>,
+    data: &dyn crate::volume::Dwi,
     table: &GradientTable,
     b0_indices: &[usize],
     shell_indices: &[usize],
     config: FitConfig,
 ) -> Result<TensorField> {
-    if data.ndim() != 4 {
-        return Err(Error::Fit(format!(
-            "expected 4-D DWI, got {}-D",
-            data.ndim()
-        )));
+    let [x, y, z, _] = crate::volume::dwi_shape(data.array(), None)?;
+    let count = data.source_count();
+    table.validate("gradient table", "gradient table", None)?;
+    crate::consistency::check_volume_count(table, Some(count))?;
+    crate::volume::check_indices(b0_indices, count)?;
+    crate::volume::check_indices(shell_indices, count)?;
+    let mut used = vec![false; count];
+    for &i in b0_indices.iter().chain(shell_indices) {
+        if used[i] {
+            return Err(Error::Fit(format!("repeated volume index {i} in DTI fit")));
+        }
+        used[i] = true;
     }
-    let shape = [data.shape()[0], data.shape()[1], data.shape()[2]];
+    let shape = [x, y, z];
     if shell_indices.is_empty() {
         return Err(Error::Fit("no DWI volumes in the working shell".into()));
     }
@@ -117,29 +123,63 @@ pub fn fit_dti(
     let (ny, nz) = (shape[1], shape[2]);
     let nvox = shape[0] * ny * nz;
 
-    let fits: Vec<VoxelFit> = (0..nvox)
-        .into_par_iter()
-        .map(|lin| {
-            let z = lin % nz;
-            let y = (lin / nz) % ny;
-            let x = lin / (nz * ny);
-            fit_voxel(data, b0_indices, shell_indices, &pinv, config, x, y, z)
-        })
-        .collect();
-
+    let b0_indices = &data.slots(b0_indices)?;
+    let shell_indices = &data.slots(shell_indices)?;
+    let view = data
+        .array()
+        .view()
+        .into_dimensionality::<Ix4>()
+        .map_err(|e| Error::Fit(e.to_string()))?;
     let mut field = TensorField {
         shape,
-        v1: Vec::with_capacity(nvox),
-        fa: Vec::with_capacity(nvox),
-        s0: Vec::with_capacity(nvox),
-        valid: Vec::with_capacity(nvox),
+        v1: vec![[0.0; 3]; nvox],
+        fa: vec![0.0; nvox],
+        s0: vec![0.0; nvox],
+        valid: vec![false; nvox],
+        n_nonfinite: 0,
     };
-    for f in fits {
-        field.v1.push(f.v1);
-        field.fa.push(f.fa);
-        field.s0.push(f.s0);
-        field.valid.push(f.valid);
-    }
+    // Visit adjacent NIfTI x samples together, keeping disjoint row-major output slabs.
+    const BLOCK: usize = 8;
+    let slab = ny * nz * BLOCK;
+    field.n_nonfinite = (
+        field.v1.par_chunks_mut(slab),
+        field.fa.par_chunks_mut(slab),
+        field.s0.par_chunks_mut(slab),
+        field.valid.par_chunks_mut(slab),
+    )
+        .into_par_iter()
+        .enumerate()
+        .map_init(
+            || vec![0.0; pinv.ncols()],
+            |yv, (block, (v1, fa, s0, valid))| {
+                let mut nonfinite = 0;
+                for z in 0..nz {
+                    for y in 0..ny {
+                        for dx in 0..v1.len() / (ny * nz) {
+                            let i = (dx * ny + y) * nz + z;
+                            let f = fit_voxel(
+                                &view,
+                                b0_indices,
+                                shell_indices,
+                                &pinv,
+                                yv,
+                                config,
+                                block * BLOCK + dx,
+                                y,
+                                z,
+                            );
+                            v1[i] = f.v1;
+                            fa[i] = f.fa;
+                            s0[i] = f.s0;
+                            valid[i] = f.valid;
+                            nonfinite += usize::from(f.nonfinite);
+                        }
+                    }
+                }
+                nonfinite
+            },
+        )
+        .sum();
     Ok(field)
 }
 
@@ -148,6 +188,7 @@ struct VoxelFit {
     fa: f64,
     s0: f64,
     valid: bool,
+    nonfinite: bool,
 }
 
 const INVALID: VoxelFit = VoxelFit {
@@ -155,14 +196,21 @@ const INVALID: VoxelFit = VoxelFit {
     fa: 0.0,
     s0: 0.0,
     valid: false,
+    nonfinite: false,
+};
+
+const NONFINITE: VoxelFit = VoxelFit {
+    nonfinite: true,
+    ..INVALID
 };
 
 #[allow(clippy::too_many_arguments)]
 fn fit_voxel(
-    data: &ArrayD<f32>,
+    data: &ArrayView4<'_, f32>,
     b0_indices: &[usize],
     shell_indices: &[usize],
     pinv: &DMatrix<f64>,
+    yv: &mut [f64],
     config: FitConfig,
     x: usize,
     y: usize,
@@ -181,16 +229,29 @@ fn fit_voxel(
             .sum::<f64>()
             / b0_indices.len() as f64
     };
+    if !s0.is_finite() {
+        return NONFINITE;
+    }
     if s0 < config.min_signal {
         return VoxelFit { s0, ..INVALID };
     }
 
-    let m = b0_indices.len() + shell_indices.len();
-    let mut yv = DVector::zeros(m);
     for (k, &i) in b0_indices.iter().chain(shell_indices).enumerate() {
-        yv[k] = f64::from(data[[x, y, z, i]]).max(MIN_POS).ln();
+        let signal = f64::from(data[[x, y, z, i]]);
+        if !signal.is_finite() {
+            return NONFINITE;
+        }
+        yv[k] = signal.max(MIN_POS).ln();
     }
-    let p = pinv * yv;
+    let mut p = [0.0; 7];
+    for (column, &value) in pinv.as_slice().as_chunks::<7>().0.iter().zip(yv.iter()) {
+        for j in 0..7 {
+            p[j] += column[j] * value;
+        }
+    }
+    if !p.iter().all(|v| v.is_finite()) {
+        return NONFINITE;
+    }
     // p = [ln S0, Dxx, Dyy, Dzz, Dxy, Dxz, Dyz].
     match principal_eigen([p[1], p[2], p[3], p[4], p[5], p[6]]) {
         Some((v1, fa)) => VoxelFit {
@@ -198,12 +259,13 @@ fn fit_voxel(
             fa,
             s0,
             valid: true,
+            nonfinite: false,
         },
         None => VoxelFit { s0, ..INVALID },
     }
 }
 
-fn pseudoinverse(
+pub(crate) fn pseudoinverse(
     table: &GradientTable,
     b0_indices: &[usize],
     shell_indices: &[usize],
@@ -216,11 +278,10 @@ fn pseudoinverse(
     for &i in shell_indices {
         let d = table.directions[i];
         let n = norm(d);
-        let (gx, gy, gz) = if n > MIN_POS {
-            (d[0] / n, d[1] / n, d[2] / n)
-        } else {
-            (0.0, 0.0, 0.0)
-        };
+        if !n.is_finite() || n <= MIN_DIRECTION_NORM {
+            return Err(Error::Fit(format!("invalid DWI direction at index {i}")));
+        }
+        let (gx, gy, gz) = (d[0] / n, d[1] / n, d[2] / n);
         let b = table.bvals[i];
         rows.extend_from_slice(&[
             1.0,
@@ -232,8 +293,17 @@ fn pseudoinverse(
             -2.0 * b * gy * gz,
         ]);
     }
-    DMatrix::from_row_slice(m, 7, &rows)
-        .pseudo_inverse(PINV_EPS)
+    if !rows.iter().all(|v| v.is_finite()) {
+        return Err(Error::Fit("non-finite design matrix".into()));
+    }
+    let design = DMatrix::from_row_slice(m, 7, &rows);
+    let svd = nalgebra::linalg::SVD::new_unordered(design, true, true);
+    let tolerance = f64::EPSILON * m.max(7) as f64 * svd.singular_values.max();
+    let rank = svd.rank(tolerance);
+    if rank < 7 {
+        return Err(Error::DesignRank { rank });
+    }
+    svd.pseudo_inverse(tolerance)
         .map_err(|e| Error::Fit(format!("singular design matrix: {e}")))
 }
 
@@ -241,6 +311,9 @@ fn pseudoinverse(
 fn principal_eigen(d: [f64; 6]) -> Option<([f64; 3], f64)> {
     let m = Matrix3::new(d[0], d[3], d[4], d[3], d[1], d[5], d[4], d[5], d[2]);
     let eig = SymmetricEigen::new(m);
+    if !eig.eigenvalues.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let lambda = [
         eig.eigenvalues[0].max(0.0),
         eig.eigenvalues[1].max(0.0),
@@ -252,6 +325,9 @@ fn principal_eigen(d: [f64; 6]) -> Option<([f64; 3], f64)> {
         return None;
     }
     let col = eig.eigenvectors.column(imax);
+    if !col.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     Some(([col[0], col[1], col[2]], fa))
 }
 
@@ -267,7 +343,7 @@ fn fractional_anisotropy(l: [f64; 3]) -> f64 {
 }
 
 /// Otsu's between-class-variance threshold over a set of positive values.
-fn otsu_threshold(values: &[f64]) -> f64 {
+pub(crate) fn otsu_threshold(values: &[f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
@@ -322,7 +398,7 @@ fn otsu_threshold(values: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::{Array, IxDyn};
+    use ndarray::{Array, ArrayD, IxDyn};
 
     fn unit(v: [f64; 3]) -> [f64; 3] {
         let n = norm(v);
@@ -461,6 +537,7 @@ mod tests {
             fa: vec![0.5, 0.5, 0.05, 0.5],
             s0: vec![100.0, 1.0, 100.0, 100.0],
             valid: vec![true; 4],
+            n_nonfinite: 0,
         };
         // bright+anisotropic kept; dark dropped; bright+isotropic dropped.
         assert_eq!(field.wm_proxy(0.2), vec![true, false, false, true]);

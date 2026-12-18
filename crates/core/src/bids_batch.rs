@@ -4,14 +4,16 @@
 //! Writes per-run `report.json` files plus a dataset summary and returns a
 //! [`BatchOutcome`]; printing is left to the caller.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::frame::GradientFrame;
+use crate::io::output::{Plan, Policy};
 use crate::io::provenance::InputFile;
-use crate::io::{bids, fsl};
+use crate::io::{bids, source::Source};
 use crate::pipeline::{self, AuditOptions};
-use crate::report::{self, Status};
+use crate::report::Status;
 use crate::VolumeInfo;
 
 /// A discovered BIDS diffusion run with its FSL sidecars.
@@ -22,8 +24,9 @@ pub struct DwiEntry {
     /// Candidate sibling masks in the DWI directory, sorted; the grid-matching
     /// one is selected at audit time (others, e.g. a T1w-space mask, are skipped).
     pub masks: Vec<PathBuf>,
-    /// Sibling BIDS `.json` sidecar, when present.
+    /// Most local applicable JSON file.
     pub sidecar: Option<PathBuf>,
+    pub sidecars: Vec<PathBuf>,
 }
 
 /// One graded run in a batch: its short name, DWI path, and verdict.
@@ -35,8 +38,9 @@ pub struct BatchItem {
 
 /// Result of auditing a whole BIDS root.
 pub struct BatchOutcome {
-    /// Most severe status across all runs (drives the process exit code).
-    pub worst: Status,
+    pub worst: Option<Status>,
+    pub exit_code: i32,
+    pub summary: serde_json::Value,
     /// Path of the written `dataset_summary.json`.
     pub summary_path: PathBuf,
     /// Per-run verdicts, in discovery order.
@@ -48,29 +52,110 @@ pub struct BatchOutcome {
 /// Returns the per-run verdicts and the worst status; it does not print, so the
 /// caller chooses how to report progress.
 pub fn run(root: &Path, options: AuditOptions, step: Option<f64>) -> Result<BatchOutcome, String> {
-    let entries = discover(root).map_err(|e| e.to_string())?;
-    if entries.is_empty() {
-        return Err(format!(
-            "no *_dwi NIfTI with sibling bvec/bval (or bvecs/bvals) found under {}",
-            root.display()
-        ));
-    }
+    run_with_tsv(root, options, step, false)
+}
 
+pub fn run_with_tsv(
+    root: &Path,
+    options: AuditOptions,
+    step: Option<f64>,
+    tsv: bool,
+) -> Result<BatchOutcome, String> {
+    let mut options = options;
+    if let Some(step) = step {
+        options.flip.coherence.step = step;
+    }
+    options.validate().map_err(|e| e.to_string())?;
+    let run_id = crate::report::now_rfc3339();
+    let inventory = inventory(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let skipped = inventory.skipped;
+    let mut failed = inventory.failed;
     let deriv = root.join("derivatives").join("gradlint");
-    fs::create_dir_all(&deriv).map_err(|e| e.to_string())?;
+    let mut plan = Plan::default();
 
     let mut items = Vec::new();
     let mut results = Vec::new();
     let mut worst = Status::Pass;
-    for entry in &entries {
-        let name = run_name(&entry.dwi);
-        let status = audit_entry(entry, &deriv, &name, options, step)?;
+    let mut protected: std::collections::BTreeSet<_> = inventory.paths.into_iter().collect();
+    let mut reports = Vec::new();
+    let mut metadata = HashMap::new();
+    let mut orientations = HashMap::new();
+    for (name, entry) in inventory.entries {
+        let relative = relative_path(root, &entry.dwi);
+        protected.extend([entry.bvec.clone(), entry.bval.clone()]);
+        protected.extend(entry.masks.iter().chain(&entry.sidecars).cloned());
+        let mut report = match audit_entry(&entry, options, step) {
+            Ok(report) => report,
+            Err(reason) => {
+                failed.push(serde_json::json!({"path": relative, "reason": reason}));
+                continue;
+            }
+        };
+        let status = report.status;
+        let mut sidecar = bids::BidsSidecar::default();
+        for path in &entry.sidecars {
+            let fields = metadata
+                .entry(path.clone())
+                .or_insert_with(|| bids::read(path).map_err(|e| e.to_string()));
+            match fields {
+                Ok(fields) => {
+                    if fields.phase_encoding_direction.is_some() {
+                        sidecar
+                            .phase_encoding_direction
+                            .clone_from(&fields.phase_encoding_direction);
+                    }
+                    sidecar.total_readout_time =
+                        fields.total_readout_time.or(sidecar.total_readout_time);
+                    sidecar.multiband_acceleration_factor = fields
+                        .multiband_acceleration_factor
+                        .or(sidecar.multiband_acceleration_factor);
+                }
+                Err(e) => report.notes.push(format!(
+                    "Ignored optional BIDS sidecar {}: {e}",
+                    path.display()
+                )),
+            }
+        }
+        if let Some(note) = sidecar_note(&sidecar) {
+            report.notes.push(note);
+        }
+        report.bids = Some(BidsSources {
+            bvec: relative_path(root, &entry.bvec),
+            bval: relative_path(root, &entry.bval),
+            json: entry
+                .sidecars
+                .iter()
+                .map(|p| relative_path(root, p))
+                .collect(),
+        });
+        let image = report.image.as_ref();
+        let flip = report.flip.as_ref();
+        if let Some(image) = image.filter(|_| entry.bvec.parent() == Some(root)) {
+            let group: &mut OrientationGroup = orientations.entry(entry.bvec.clone()).or_default();
+            group.add(relative.split('/').next().unwrap_or_default(), image);
+        }
         worst = worst.max(status);
         results.push(serde_json::json!({
             "name": name,
             "dwi": entry.dwi.display().to_string(),
             "status": status.label(),
+            "path": relative,
+            "report": format!("{name}_report.json"),
+            "timestamp": report.timestamp,
+            "flip_decision": flip.map(|f| f.decision),
+            "best_label": flip.map(|f| &f.best.label),
+            "relative_margin": flip.map(|f| f.relative_margin),
+            "working_b": flip.map(|f| f.working_b),
+            "mask_source": image.map(|m| &m.mask_source),
+            "mask_mean_fa": flip.map(|f| f.mask_mean_fa),
+            "b0_relative_drift": report
+                .b0_drift
+                .as_ref()
+                .filter(|d| d.indices.len() >= 2)
+                .map(|d| d.relative_drift),
+            "non_unit_fraction": report.norm_stats.as_ref().map(|n| n.non_unit_fraction),
         }));
+        reports.push((entry.bvec, report));
         items.push(BatchItem {
             name,
             dwi: entry.dwi.clone(),
@@ -78,18 +163,59 @@ pub fn run(root: &Path, options: AuditOptions, step: Option<f64>) -> Result<Batc
         });
     }
 
+    plan.protect(protected);
+    for (item, (bvec, mut report)) in items.iter().zip(reports) {
+        if orientations
+            .get(&bvec)
+            .is_some_and(|group| group.multiple && group.different && group.oblique)
+        {
+            report.notes.push("Root bvec shared across subjects with different oblique orientations. Verify the image-relative gradients.".into());
+        }
+        plan.add(
+            &deriv.join(format!("{}_report.json", item.name)),
+            serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
+            Policy::Refresh,
+        );
+    }
+    if tsv {
+        plan.add(
+            &deriv.join("dataset_summary.tsv"),
+            table(&results).into_bytes(),
+            Policy::Refresh,
+        );
+    }
+    let complete = skipped.is_empty() && failed.is_empty() && !items.is_empty();
+    let worst = (!items.is_empty()).then_some(worst);
+    let exit_code = match worst {
+        None => 1,
+        Some(_) if !complete => 3,
+        Some(status) => status.exit_code(),
+    };
     let summary = serde_json::json!({
+        "run_id": run_id,
+        "complete": complete,
+        "exit_code": exit_code,
+        "n_detected": inventory.n_detected,
+        "n_evaluated": items.len(),
+        "n_skipped": skipped.len(),
+        "n_failed": failed.len(),
+        "skipped": skipped,
+        "failed": failed,
         "tool": "gradlint",
         "bids_root": root.display().to_string(),
-        "n_datasets": entries.len(),
-        "status": worst.label(),
+        "n_datasets": items.len(),
+        "status": worst,
         "results": results,
     });
     let summary_path = deriv.join("dataset_summary.json");
     let text = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
-    fs::write(&summary_path, text).map_err(|e| e.to_string())?;
+    plan.add(&summary_path, text.into_bytes(), Policy::BatchSummary);
+    fs::create_dir_all(&deriv).map_err(|e| e.to_string())?;
+    plan.commit().map_err(|e| e.to_string())?;
     Ok(BatchOutcome {
         worst,
+        summary,
+        exit_code,
         summary_path,
         items,
     })
@@ -97,40 +223,116 @@ pub fn run(root: &Path, options: AuditOptions, step: Option<f64>) -> Result<Batc
 
 fn audit_entry(
     entry: &DwiEntry,
-    deriv: &Path,
-    name: &str,
     options: AuditOptions,
     step: Option<f64>,
-) -> Result<Status, String> {
-    let table = fsl::read(&entry.bvec, &entry.bval).map_err(|e| e.to_string())?;
-    let (data, info) = crate::read_volume_with_info(&entry.dwi).map_err(|e| e.to_string())?;
+) -> Result<crate::Report, String> {
+    let (table, mut inputs) = Source::Fsl(&entry.bvec, &entry.bval)
+        .read()
+        .map_err(|e| e.to_string())?;
+    options
+        .validate_inputs(&table, &inputs)
+        .map_err(|e| e.to_string())?;
+    let (data, info, _) =
+        pipeline::read_dwi(&entry.dwi, &table, options).map_err(|e| e.to_string())?;
     let mut options = options;
     pipeline::apply_geometry(&mut options, &info, GradientFrame::Fsl, step);
-    let selected = select_mask(&entry.masks, &info);
-    let mut inputs = vec![
-        InputFile::of(&entry.bvec).map_err(|e| e.to_string())?,
-        InputFile::of(&entry.bval).map_err(|e| e.to_string())?,
-    ];
+    let (selected, ambiguous) = select_mask(entry, &info);
+    let mut image = pipeline::image_context(
+        &entry.dwi,
+        selected.as_ref().map(|(path, _)| path.as_path()),
+        &info,
+        GradientFrame::Fsl,
+        &options,
+    );
     let mask = match &selected {
         Some((path, mask)) => {
-            inputs.push(InputFile::of(path).map_err(|e| e.to_string())?);
-            Some(mask.as_slice())
+            let input = InputFile::of(path).map_err(|e| e.to_string())?;
+            if let Some(file) = &mut image.mask {
+                file.sha256 = Some(input.sha256.clone());
+                file.bytes = Some(input.bytes);
+                image.mask_source = "bids".into();
+            }
+            inputs.push(input);
+            options.mask_volumes = mask.volumes;
+            Some(mask.values.as_slice())
         }
         None => None,
     };
-    let mut report =
-        pipeline::audit(&table, Some(&data), mask, inputs, options).map_err(|e| e.to_string())?;
-    if let Some(note) = sidecar_note(entry.sidecar.as_deref()) {
-        report = report.with_note(note);
+    let mut report = pipeline::audit_image(&table, Some(&data), mask, inputs, options)
+        .map_err(|e| e.to_string())?;
+    report.image = Some(image);
+    if ambiguous {
+        report = report.with_note("Ambiguous BIDS masks: using the FA proxy");
     }
-    let out = deriv.join(format!("{name}_report.json"));
-    report::write(&out, &report).map_err(|e| e.to_string())?;
-    Ok(report.status)
+    Ok(report)
 }
 
-/// Summarize a BIDS sidecar's present fields as one informational note.
-fn sidecar_note(path: Option<&Path>) -> Option<String> {
-    let sidecar = bids::read(path?).ok()?;
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BidsSources {
+    pub bvec: String,
+    pub bval: String,
+    pub json: Vec<String>,
+}
+
+#[derive(Default)]
+struct OrientationGroup {
+    first: Option<(String, [[f64; 3]; 3])>,
+    multiple: bool,
+    different: bool,
+    oblique: bool,
+}
+
+impl OrientationGroup {
+    fn add(&mut self, subject: &str, image: &crate::io::provenance::ImageContext) {
+        let rotation: [[f64; 3]; 3] = std::array::from_fn(|i| {
+            std::array::from_fn(|j| image.affine[i][j] / image.voxel_sizes[j])
+        });
+        self.oblique |= rotation
+            .iter()
+            .flatten()
+            .any(|v| v.abs() > 1e-5 && v.abs() < 1.0 - 1e-5);
+        let (first, basis) = self
+            .first
+            .get_or_insert_with(|| (subject.to_owned(), rotation));
+        self.multiple |= first != subject;
+        self.different |= basis
+            .iter()
+            .flatten()
+            .zip(rotation.iter().flatten())
+            .any(|(a, b)| (a - b).abs() > 1e-5);
+    }
+}
+
+fn table(results: &[serde_json::Value]) -> String {
+    let columns = [
+        "name",
+        "path",
+        "status",
+        "report",
+        "flip_decision",
+        "best_label",
+        "relative_margin",
+        "working_b",
+        "mask_source",
+        "mask_mean_fa",
+        "b0_relative_drift",
+        "non_unit_fraction",
+    ];
+    let mut text = columns.join("\t");
+    text.push('\n');
+    for row in results {
+        let cells = columns.map(|key| match &row[key] {
+            serde_json::Value::Null => "n/a".into(),
+            serde_json::Value::String(s) => s.replace(['\t', '\n', '\r'], " "),
+            value => value.to_string(),
+        });
+        text.push_str(&cells.join("\t"));
+        text.push('\n');
+    }
+    text
+}
+
+fn sidecar_note(sidecar: &bids::BidsSidecar) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(pe) = &sidecar.phase_encoding_direction {
         parts.push(format!("PE={pe}"));
@@ -144,57 +346,203 @@ fn sidecar_note(path: Option<&Path>) -> Option<String> {
     (!parts.is_empty()).then(|| format!("BIDS sidecar: {}", parts.join(", ")))
 }
 
-/// Recursively find `*_dwi.nii[.gz]` files that have sibling FSL gradients,
-/// tolerating both the `.bvec`/`.bval` and HCP `.bvecs`/`.bvals` spellings, and
-/// recording an optional sibling mask and `.json` sidecar.
+struct Inventory {
+    paths: Vec<PathBuf>,
+    entries: Vec<(String, DwiEntry)>,
+    skipped: Vec<serde_json::Value>,
+    failed: Vec<serde_json::Value>,
+    n_detected: usize,
+}
+
+fn relative_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Runs with resolved FSL gradients, in discovery order.
 pub fn discover(root: &Path) -> std::io::Result<Vec<DwiEntry>> {
-    let mut files = Vec::new();
-    walk(root, &mut files)?;
-    files.sort();
+    Ok(inventory(root)?
+        .entries
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect())
+}
+
+fn inventory(root: &Path) -> std::io::Result<Inventory> {
+    inventory_with(root, |dir| fs::read_dir(dir))
+}
+
+fn inventory_with(
+    root: &Path,
+    mut read_dir: impl FnMut(&Path) -> std::io::Result<fs::ReadDir>,
+) -> std::io::Result<Inventory> {
+    let mut paths = Vec::new();
+    let mut failed = Vec::new();
+    let mut directories = HashMap::new();
+    walk(
+        root,
+        root,
+        0,
+        &mut paths,
+        &mut failed,
+        &mut directories,
+        &mut read_dir,
+    )?;
+    paths.sort();
+    failed.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    let n_detected = paths.len() + failed.len();
     let mut entries = Vec::new();
-    for path in files {
-        let Some(base) = nifti_base(&path) else {
-            continue;
+    let mut skipped = Vec::new();
+    let mut protect = Vec::new();
+    let mut names = HashSet::new();
+    let mut seen = HashSet::new();
+    for (index, path) in paths.iter().enumerate() {
+        let (bvec, bval, sidecars) = match resolve(root, path, &directories) {
+            Ok(files) => files,
+            Err(reason) => {
+                protect.push(path.clone());
+                skipped
+                    .push(serde_json::json!({"path": relative_path(root, path), "reason": reason}));
+                continue;
+            }
         };
-        let (Some(bvec), Some(bval)) = (
-            first_sibling(&base, &["bvec", "bvecs"]),
-            first_sibling(&base, &["bval", "bvals"]),
-        ) else {
-            continue;
+        let handle = match same_file::Handle::from_path(path) {
+            Ok(handle) => handle,
+            Err(error) => {
+                failed.push(serde_json::json!({
+                    "path": relative_path(root, path),
+                    "reason": error.to_string(),
+                }));
+                continue;
+            }
         };
-        let sidecar = first_sibling(&base, &["json"]);
-        let masks = path.parent().map(find_masks).unwrap_or_default();
-        entries.push(DwiEntry {
-            dwi: path,
-            bvec,
-            bval,
-            masks,
-            sidecar,
-        });
+        protect.push(path.clone());
+        if !seen.insert(handle) {
+            skipped.push(serde_json::json!({
+                "path": relative_path(root, path), "reason": "Duplicate DWI file"
+            }));
+            continue;
+        }
+        let base_name = run_name(path);
+        let mut name = base_name.clone();
+        let mut suffix = index + 1;
+        while !names.insert(name.to_lowercase()) {
+            name = format!("{base_name}_entry{suffix}");
+            suffix += 1;
+        }
+        entries.push((
+            name,
+            DwiEntry {
+                dwi: path.clone(),
+                bvec,
+                bval,
+                masks: directories[path.parent().unwrap_or(root)].masks.clone(),
+                sidecar: sidecars.last().cloned(),
+                sidecars,
+            },
+        ));
     }
-    Ok(entries)
+    Ok(Inventory {
+        paths: protect,
+        entries,
+        skipped,
+        failed,
+        n_detected,
+    })
 }
 
-/// First existing sibling of `base` carrying one of `exts`, in priority order.
-fn first_sibling(base: &Path, exts: &[&str]) -> Option<PathBuf> {
-    exts.iter()
-        .map(|ext| base.with_extension(ext))
-        .find(|p| p.is_file())
+#[derive(Default)]
+struct Directory {
+    masks: Vec<PathBuf>,
+    candidates: Vec<PathBuf>,
 }
 
-/// Candidate masks in `dir`: NIfTIs whose name contains "mask" (covers
-/// `*brainmask*`), skipping macOS `._` sidecars. Sorted for determinism; the
-/// caller selects the one whose grid matches the DWI.
-fn find_masks(dir: &Path) -> Vec<PathBuf> {
-    let mut masks: Vec<PathBuf> = match fs::read_dir(dir) {
-        Ok(rd) => rd
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_file() && is_mask_name(p))
-            .collect(),
-        Err(_) => Vec::new(),
+fn applicable(stem: &str, run: &str) -> bool {
+    if stem == "dwi" || stem == run {
+        return true;
+    }
+    let Some(prefix) = stem.strip_suffix("_dwi") else {
+        return false;
     };
-    masks.sort();
-    masks
+    let mut keys = HashSet::new();
+    prefix.split('_').all(|part| {
+        part.split_once('-').is_some_and(|(key, value)| {
+            !key.is_empty()
+                && !value.is_empty()
+                && keys.insert(key)
+                && run.split('_').any(|entity| entity == part)
+        })
+    })
+}
+
+fn resolve(
+    root: &Path,
+    path: &Path,
+    directories: &HashMap<PathBuf, Directory>,
+) -> Result<(PathBuf, PathBuf, Vec<PathBuf>), String> {
+    let run = run_name(path);
+    let mut entities = HashMap::new();
+    for part in run.split('_') {
+        if let Some((key, value)) = part.split_once('-') {
+            if key.is_empty() || value.is_empty() || entities.insert(key, value).is_some() {
+                return Err(format!("Invalid or repeated BIDS entity {key}"));
+            }
+        }
+    }
+    for component in path.strip_prefix(root).unwrap_or(path).iter().take(2) {
+        if let Some((key @ ("sub" | "ses"), value)) =
+            component.to_str().and_then(|s| s.split_once('-'))
+        {
+            if entities.get(key).is_some_and(|&label| label != value) {
+                return Err(format!("Conflicting BIDS entity {key}"));
+            }
+        }
+    }
+    let mut bvec = None;
+    let mut bval = None;
+    let mut sidecars = Vec::new();
+    for dir in path.ancestors().skip(1) {
+        let mut matches = [None, None, None];
+        for candidate in &directories[dir].candidates {
+            let kind = match candidate.extension().and_then(|s| s.to_str()) {
+                Some("bvec" | "bvecs") => 0,
+                Some("bval" | "bvals") => 1,
+                _ => 2,
+            };
+            if (kind == 0 && bvec.is_some()) || (kind == 1 && bval.is_some()) {
+                continue;
+            }
+            let stem = candidate
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if !applicable(stem, &run) {
+                continue;
+            }
+            if matches[kind].replace(candidate).is_some() {
+                return Err(format!(
+                    "Ambiguous BIDS inheritance for {} in {}",
+                    ["bvec", "bval", "json"][kind],
+                    dir.display()
+                ));
+            }
+        }
+        bvec = bvec.or(matches[0]);
+        bval = bval.or(matches[1]);
+        if let Some(json) = matches[2] {
+            sidecars.push(json.clone());
+        }
+        if dir == root {
+            break;
+        }
+    }
+    sidecars.reverse();
+    match (bvec, bval) {
+        (Some(vec), Some(val)) => Ok((vec.clone(), val.clone(), sidecars)),
+        _ => Err("Unresolved bvec/bval pair after BIDS inheritance".into()),
+    }
 }
 
 fn is_mask_name(path: &Path) -> bool {
@@ -207,35 +555,114 @@ fn is_mask_name(path: &Path) -> bool {
         && (lower.ends_with(".nii") || lower.ends_with(".nii.gz"))
 }
 
-/// Load the first candidate mask whose voxel grid matches the DWI; `None` (use
-/// the FA proxy) if none match, so a non-DWI-grid mask never aborts the run.
-fn select_mask(candidates: &[PathBuf], info: &VolumeInfo) -> Option<(PathBuf, Vec<bool>)> {
-    let expected: usize = info.shape.iter().take(3).product();
-    for path in candidates {
-        if let Ok(mask) = crate::read_mask(path) {
-            if mask.len() == expected {
-                return Some((path.clone(), mask));
-            }
-        }
-    }
-    None
+fn entity<'a>(path: &'a Path, prefix: &str) -> Option<&'a str> {
+    path.file_name()?
+        .to_str()?
+        .split('.')
+        .next()?
+        .split('_')
+        .find_map(|part| part.strip_prefix(prefix))
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            if path.file_name().and_then(|n| n.to_str()) == Some("derivatives") {
-                continue;
+fn mask_score(dwi: &Path, mask: &Path) -> Option<usize> {
+    let mut score = 0;
+    for key in ["sub-", "ses-", "acq-", "dir-", "run-"] {
+        if let Some(value) = entity(mask, key) {
+            let expected = entity(dwi, key)?;
+            if value != expected
+                && !(key == "run-"
+                    && value.trim_start_matches('0') == expected.trim_start_matches('0'))
+            {
+                return None;
             }
-            walk(&path, out)?;
-        } else {
-            out.push(path);
+            score += 1;
         }
     }
+    Some(score)
+}
+
+type SelectedMask = (PathBuf, crate::volume::GridMask);
+
+fn select_mask(entry: &DwiEntry, info: &VolumeInfo) -> (Option<SelectedMask>, bool) {
+    let mut candidates: Vec<_> = entry
+        .masks
+        .iter()
+        .filter_map(|path| mask_score(&entry.dwi, path).map(|score| (score, path)))
+        .collect();
+    candidates.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    let mut selected = None;
+    let mut best = 0;
+    for (score, path) in candidates {
+        if score < best {
+            break;
+        }
+        if let Ok(mask) = crate::volume::read_grid_mask(path, info) {
+            if selected.is_some() {
+                return (None, true);
+            }
+            selected = Some((path.clone(), mask));
+            best = score;
+        }
+    }
+    (selected, false)
+}
+
+fn walk(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    failed: &mut Vec<serde_json::Value>,
+    directories: &mut HashMap<PathBuf, Directory>,
+    read_dir: &mut impl FnMut(&Path) -> std::io::Result<fs::ReadDir>,
+) -> std::io::Result<()> {
+    let mut index = Directory::default();
+    for entry in read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("._") {
+            continue;
+        }
+        if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("json" | "bvec" | "bvecs" | "bval" | "bvals")
+        ) && path.is_file()
+        {
+            index.candidates.push(path);
+            continue;
+        }
+        if depth == 3 {
+            if is_mask_name(&path) && path.is_file() {
+                index.masks.push(path.clone());
+            }
+            if nifti_base(&path).is_some() {
+                match path.metadata() {
+                    Ok(meta) if meta.is_file() => out.push(path),
+                    Ok(_) => {}
+                    Err(error) => failed.push(serde_json::json!({
+                        "path": relative_path(root, &path),
+                        "reason": error.to_string(),
+                    })),
+                }
+            }
+        } else if entry.file_type()?.is_dir() {
+            match depth {
+                0 if name.starts_with("sub-") => {
+                    walk(root, &path, 1, out, failed, directories, read_dir)?
+                }
+                1 if name.starts_with("ses-") => {
+                    walk(root, &path, 2, out, failed, directories, read_dir)?
+                }
+                1 | 2 if name == "dwi" => walk(root, &path, 3, out, failed, directories, read_dir)?,
+                _ => {}
+            }
+        }
+    }
+    index.masks.sort();
+    index.candidates.sort();
+    directories.insert(dir.to_owned(), index);
     Ok(())
 }
 
@@ -264,6 +691,8 @@ fn run_name(dwi: &Path) -> String {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    include!("../../../tests/bids.rs");
 
     #[test]
     fn discovers_dwi_with_sidecars_and_skips_derivatives() {
@@ -323,10 +752,10 @@ mod tests {
             r#"{"PhaseEncodingDirection":"j-","MultibandAccelerationFactor":3}"#,
         )
         .unwrap();
-        let note = sidecar_note(Some(&path)).unwrap();
+        let note = sidecar_note(&bids::read(&path).unwrap()).unwrap();
         assert!(note.contains("PE=j-"));
         assert!(note.contains("MB=3"));
-        assert!(sidecar_note(None).is_none());
+        assert!(sidecar_note(&bids::BidsSidecar::default()).is_none());
     }
 
     #[test]
@@ -340,5 +769,46 @@ mod tests {
     fn worst_status_is_most_severe() {
         assert_eq!(Status::Pass.max(Status::Warn), Status::Warn);
         assert_eq!(Status::Flag.max(Status::Warn), Status::Flag);
+    }
+
+    #[test]
+    fn colliding_basenames_and_case_variants_remain_unique() {
+        let dir = tempdir().unwrap();
+        let runs = [
+            ("ses-01", "sub-01_dwi"),
+            ("ses-02", "SUB-01_dwi"),
+            ("ses-03", "sub-01_dwi"),
+        ];
+        for (ses, stem) in runs {
+            let dwi = dir.path().join("sub-01").join(ses).join("dwi");
+            fs::create_dir_all(&dwi).unwrap();
+            for ext in ["nii", "bvec", "bval"] {
+                fs::write(dwi.join(format!("{stem}.{ext}")), ses).unwrap();
+            }
+        }
+        let inv = inventory(dir.path()).unwrap();
+        assert_eq!(inv.entries.len(), 3);
+        let unique: HashSet<_> = inv
+            .entries
+            .iter()
+            .map(|(name, _)| name.to_lowercase())
+            .collect();
+        assert_eq!(unique.len(), 3);
+    }
+
+    #[test]
+    fn failed_bvec_validation_reports_bvec_path() {
+        let dir = tempdir().unwrap();
+        let dwi_dir = dir.path().join("sub-01").join("dwi");
+        fs::create_dir_all(&dwi_dir).unwrap();
+        let bvec = dwi_dir.join("sub-01_dwi.bvec");
+        let bval = dwi_dir.join("sub-01_dwi.bval");
+        fs::write(dwi_dir.join("sub-01_dwi.nii"), b"not-reached").unwrap();
+        fs::write(&bvec, "0 0\n0 0\n0 0\n").unwrap();
+        fs::write(&bval, "0 1000\n").unwrap();
+        let outcome = run(dir.path(), AuditOptions::default(), None).unwrap();
+        assert_eq!(outcome.exit_code, 1);
+        let reason = outcome.summary["failed"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("sub-01_dwi.bvec"), "reason={reason}");
     }
 }

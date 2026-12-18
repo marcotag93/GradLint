@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import jinja2
-
 from .model import Report, correction_presentation
 
 _STATUS_COLORS = {"PASS": "#1a8a3a", "WARN": "#c77800", "FLAG": "#c0271b"}
@@ -67,7 +65,22 @@ _TEMPLATE = """<!DOCTYPE html>
         src="{{ figures.margin }}">{% endif %}
       {% if figures.glyphs %}<img class="glyphs" alt="tensor glyph orientation"
         src="{{ figures.glyphs }}">{% endif %}
+      {% if figures.glyphs_inferior %}<img class="glyphs"
+        alt="tensor glyph orientation (inferior ROI)"
+        src="{{ figures.glyphs_inferior }}">{% endif %}
     </div>
+  </section>
+  {% endif %}
+
+  {% if report.checks %}
+  <section>
+    <h2>Checks</h2>
+    <table>
+      <tr><th>Check</th><th>Result</th></tr>
+      {% for name, check in report.checks.items() %}
+      <tr><td>{{ name }}</td><td>{{ check.label }}</td></tr>
+      {% endfor %}
+    </table>
   </section>
   {% endif %}
 
@@ -78,15 +91,21 @@ _TEMPLATE = """<!DOCTYPE html>
     <ul>
       <li><strong>Decision:</strong> {{ flip.decision }}</li>
       <li><strong>Working shell:</strong>
-        b&approx;{{ flip.working_b|g }} ({{ flip.n_wm_voxels }} WM voxels)</li>
+        b&approx;{{ flip.working_b|g }} ({{ flip.n_wm_voxels }} mask voxels)</li>
+      {% if flip.n_usable is not none %}
+      <li><strong>Usable fits:</strong> {{ flip.n_usable }}</li>
+      {% endif %}
       <li><strong>Best:</strong> <code>{{ flip.best.label }}</code>
-        (coherence {{ flip.best.coherence|f4 }})</li>
+        (coherence {{ flip.best.coherence|f4 }}, {{ flip.best.n_samples }} samples)</li>
       <li><strong>Runner-up:</strong> <code>{{ flip.runner_up.label }}</code>
         (coherence {{ flip.runner_up.coherence|f4 }})</li>
       <li><strong>Margin:</strong> {{ flip.margin|f4 }}
         (relative {{ flip.relative_margin|pct }}%)</li>
+      <li><strong>Repair threshold:</strong> {{ (flip.margin_threshold * 100)|g }}%</li>
     </ul>
   </section>
+  {% else %}
+  <p>Scheme only. Gradient orientation was not tested.</p>
   {% endif %}
 
   {% if correction %}
@@ -144,6 +163,9 @@ _TEMPLATE = """<!DOCTYPE html>
         <td>{% if s.meets_csd_minimum %}&#10003;{% else %}&#10007;{% endif %}</td>
         <td>{{ s.duplicates|length }}</td>
       </tr>
+      {% if s.angular_detail %}
+      <tr><td colspan="7">{{ s.angular_detail }}</td></tr>
+      {% endif %}
       {% endfor %}
     </table>
   </section>
@@ -152,11 +174,15 @@ _TEMPLATE = """<!DOCTYPE html>
   {% if report.b0_drift %}
   <section>
     <h2>b0 signal drift</h2>
+    {% if report.b0_drift.indices|length < 2 %}
+    <p>Not estimable with fewer than two b0 volumes.</p>
+    {% else %}
     <ul>
       <li><strong>Slope:</strong> {{ report.b0_drift.slope|f4g }} per volume</li>
       <li><strong>Relative drift:</strong>
         {{ report.b0_drift.relative_drift|pct }}%</li>
     </ul>
+    {% endif %}
   </section>
   {% endif %}
 
@@ -199,12 +225,16 @@ def render_html(
     with_figures: bool = True,
     glyphs: dict[str, object] | None = None,
     figure_data: dict[str, str] | None = None,
+    glyph_center: tuple[int, int, int] | None = None,
+    glyph_roi: str = "auto",
 ) -> str:
     """Render a report as a self-contained HTML document.
 
     When ``with_figures`` is true, matplotlib figures are generated and embedded
     inline as base64 PNGs; otherwise the figure section is omitted.
     """
+    import jinja2
+
     figures: dict[str, str] = {}
     if with_figures:
         if figure_data is not None:
@@ -212,7 +242,12 @@ def render_html(
         else:
             from .figures import build_figures
 
-            figures = build_figures(report, glyphs=glyphs)
+            figures = build_figures(
+                report,
+                glyphs=glyphs,
+                glyph_center=glyph_center,
+                glyph_roi=glyph_roi,
+            )
 
     env = jinja2.Environment(autoescape=True, trim_blocks=True)
     env.filters.update(_FILTERS)

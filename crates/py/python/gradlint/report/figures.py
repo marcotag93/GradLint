@@ -10,14 +10,11 @@ import io
 from pathlib import Path
 from typing import Any
 
-import matplotlib
+import numpy as np
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 
-matplotlib.use("Agg")
-
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-
-from .model import Report  # noqa: E402
+from .model import Report, figure_slugs
 
 STATUS_COLORS = {"PASS": "#1a8a3a", "WARN": "#c77800", "FLAG": "#c0271b"}
 _DPI = 110
@@ -25,26 +22,47 @@ _GLYPH_DPI = 160
 
 
 def build_figures(
-    report: Report, *, glyphs: dict[str, Any] | None = None
+    report: Report,
+    *,
+    glyphs: dict[str, Any] | None = None,
+    glyph_center: tuple[int, int, int] | None = None,
+    glyph_roi: str = "auto",
 ) -> dict[str, str]:
     """Render every figure the report has data for, keyed by slug."""
+    if glyph_roi not in {"auto", "inferior", "both"}:
+        raise ValueError(
+            f"invalid glyph_roi {glyph_roi!r}: expected 'auto', 'inferior', or 'both'"
+        )
+    if glyph_center is not None and glyph_roi != "auto":
+        raise ValueError("glyph_center cannot be combined with glyph_roi")
+    renderers = {
+        "shells": shell_histogram,
+        "sphere": direction_sphere,
+        "drift": b0_drift_plot,
+        "coherence": coherence_bar,
+        "margin": margin_gauge,
+    }
     figures: dict[str, str] = {}
-    if report.shells is not None:
-        figures["shells"] = shell_histogram(report)
-    if report.scheme.directions:
-        figures["sphere"] = direction_sphere(report)
-    if report.b0_drift is not None and len(report.b0_drift.indices) > 1:
-        figures["drift"] = b0_drift_plot(report)
-    if report.flip is not None:
-        if report.flip.ranking:
-            figures["coherence"] = coherence_bar(report)
-        figures["margin"] = margin_gauge(report)
-        if glyphs is not None:
+    for slug in figure_slugs(report, glyphs is not None, glyph_roi=glyph_roi):
+        if slug == "glyphs" and glyphs is not None:
             from .glyphs import glyph_figure
 
-            figures["glyphs"] = _encode(
-                glyph_figure(report, glyphs), tight=False, dpi=_GLYPH_DPI
+            roi = "inferior" if glyph_roi == "inferior" else "auto"
+            figures[slug] = _encode(
+                glyph_figure(report, glyphs, center=glyph_center, roi=roi),
+                tight=False,
+                dpi=_GLYPH_DPI,
             )
+        elif slug == "glyphs_inferior" and glyphs is not None:
+            from .glyphs import glyph_figure
+
+            figures[slug] = _encode(
+                glyph_figure(report, glyphs, roi="inferior"),
+                tight=False,
+                dpi=_GLYPH_DPI,
+            )
+        else:
+            figures[slug] = renderers[slug](report)
     return figures
 
 
@@ -55,7 +73,8 @@ def shell_histogram(report: Report) -> str:
     counts = [s.count for s in shells]
     colors = ["#6c757d" if s.is_b0 else "#2b6cb0" for s in shells]
 
-    fig, ax = plt.subplots(figsize=(5.2, 3.0))
+    fig = Figure(figsize=(5.2, 3.0))
+    ax = fig.subplots()
     bars = ax.bar(labels, counts, color=colors)
     ax.bar_label(bars, padding=2, fontsize=8)
     ax.set_ylabel("volumes")
@@ -72,7 +91,7 @@ def direction_sphere(report: Report) -> str:
     keep = norms > 1e-6
     unit = dirs[keep] / norms[keep, None]
 
-    fig = plt.figure(figsize=(4.4, 4.4))
+    fig = Figure(figsize=(4.4, 4.4))
     ax = fig.add_subplot(111, projection="3d")
     u, v = np.mgrid[0 : 2 * np.pi : 24j, 0 : np.pi : 12j]
     ax.plot_wireframe(
@@ -102,7 +121,8 @@ def b0_drift_plot(report: Report) -> str:
     y = np.asarray(drift.mean_signal, dtype=float)
     intercept = y.mean() - drift.slope * x.mean()
 
-    fig, ax = plt.subplots(figsize=(5.2, 3.0))
+    fig = Figure(figsize=(5.2, 3.0))
+    ax = fig.subplots()
     ax.plot(x, y, "o-", color="#2b6cb0", label="mean b0 signal")
     ax.plot(x, drift.slope * x + intercept, "--", color="#c77800", label="trend")
     ax.set_xlabel("volume index")
@@ -121,15 +141,16 @@ def coherence_bar(report: Report) -> str:
     values = [c.coherence for c in ranking]
     colors = []
     for c in ranking:
-        if c.label == flip.best.label:
-            colors.append("#c0271b" if not c.is_identity else "#1a8a3a")
-        elif c.is_identity:
-            colors.append("#1a8a3a")
+        if c.is_identity or c.matrix == [[-1, 0, 0], [0, -1, 0], [0, 0, -1]]:
+            colors.append(STATUS_COLORS["PASS"])
+        elif c.label == flip.best.label:
+            colors.append(STATUS_COLORS["FLAG"])
         else:
             colors.append("#b0bec5")
 
     width = max(5.2, len(labels) * 0.16)
-    fig, ax = plt.subplots(figsize=(width, 3.0))
+    fig = Figure(figsize=(width, 3.0))
+    ax = fig.subplots()
     ax.bar(range(len(values)), values, color=colors)
     ax.set_xticks(range(len(labels)))
     ax.set_xticklabels(labels, rotation=90, fontsize=5)
@@ -147,7 +168,8 @@ def margin_gauge(report: Report) -> str:
     hi = max(margin, threshold) * 1.35
     bar_color = STATUS_COLORS.get(report.status, "#444444")
 
-    fig, ax = plt.subplots(figsize=(5.2, 1.8))
+    fig = Figure(figsize=(5.2, 1.8))
+    ax = fig.subplots()
     ax.axvspan(0.0, threshold, color="#fbe6cf", zorder=0)  # repair withheld
     ax.axvspan(threshold, hi, color="#e3f0e6", zorder=0)  # confident repair
     ax.axvline(threshold, color="#c77800", lw=1.2, ls="--", zorder=1)
@@ -184,9 +206,19 @@ def save_figures(
     out_dir: Path,
     *,
     glyphs: dict[str, Any] | None = None,
+    glyph_center: tuple[int, int, int] | None = None,
+    glyph_roi: str = "auto",
 ) -> list[Path]:
     """Write every available report figure as a PNG into ``out_dir``."""
-    return save_figure_data(build_figures(report, glyphs=glyphs), out_dir)
+    return save_figure_data(
+        build_figures(
+            report,
+            glyphs=glyphs,
+            glyph_center=glyph_center,
+            glyph_roi=glyph_roi,
+        ),
+        out_dir,
+    )
 
 
 def save_figure_data(figures: dict[str, str], out_dir: Path) -> list[Path]:
@@ -201,7 +233,8 @@ def save_figure_data(figures: dict[str, str], out_dir: Path) -> list[Path]:
     return written
 
 
-def _encode(fig: plt.Figure, *, tight: bool = True, dpi: int = _DPI) -> str:
+def _encode(fig: Figure, *, tight: bool = True, dpi: int = _DPI) -> str:
+    FigureCanvasAgg(fig)
     buffer = io.BytesIO()
     if tight:
         fig.tight_layout()
@@ -211,6 +244,5 @@ def _encode(fig: plt.Figure, *, tight: bool = True, dpi: int = _DPI) -> str:
         dpi=dpi,
         bbox_inches="tight" if tight else None,
     )
-    plt.close(fig)
     payload = base64.b64encode(buffer.getvalue()).decode("ascii")
     return f"data:image/png;base64,{payload}"

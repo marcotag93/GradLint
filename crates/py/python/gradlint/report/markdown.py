@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .model import Report
+from .model import Report, correction_presentation
 
 _STATUS_BADGE = {"PASS": "✅ PASS", "WARN": "⚠️ WARN", "FLAG": "❌ FLAG"}
 
@@ -17,6 +17,10 @@ def render_markdown(report: Report) -> str:
     ]
     lines += _flip_section(report)
     lines += _repair_section(report)
+    if report.checks:
+        lines += ["", "## Checks", "", "| Check | Result |", "| --- | --- |"]
+        for name, check in report.checks.items():
+            lines.append(f"| {name} | {check.label} |")
     lines += _shell_section(report)
     lines += _angular_section(report)
     lines += _drift_section(report)
@@ -28,30 +32,36 @@ def render_markdown(report: Report) -> str:
 def _flip_section(report: Report) -> list[str]:
     flip = report.flip
     if flip is None:
-        return []
+        return ["", "Scheme only. Gradient orientation was not tested."]
     return [
         "",
         "## Flip / permutation detection",
         "",
         f"- **Decision:** {flip.decision}",
-        f"- **Working shell:** b≈{flip.working_b:g} ({flip.n_wm_voxels} WM voxels)",
+        f"- **Working shell:** b≈{flip.working_b:g} ({flip.n_wm_voxels} mask voxels)",
+        *([f"- **Usable fits:** {flip.n_usable}"] if flip.n_usable is not None else []),
         f"- **Best candidate:** `{flip.best.label}` "
-        f"(coherence {flip.best.coherence:.4f})",
+        f"(coherence {flip.best.coherence:.4f}, {flip.best.n_samples} samples)",
         f"- **Runner-up:** `{flip.runner_up.label}` "
         f"(coherence {flip.runner_up.coherence:.4f})",
         f"- **Margin:** {flip.margin:.4f} "
         f"(relative {flip.relative_margin * 100:.2f}%)",
+        f"- **Repair threshold:** {flip.margin_threshold * 100:g}%",
     ]
 
 
 def _repair_section(report: Report) -> list[str]:
+    correction = correction_presentation(report)
+    if correction is None:
+        return []
+    applied = correction.kind in {"applied", "force_applied"}
+    title = "Applied repair" if applied else "Correction status"
+    lines = ["", f"## {title}", "", correction.summary]
     repair = report.repair
     if repair is None:
-        return []
+        return lines
     outputs = ", ".join(f"`{o}`" for o in repair.outputs) or "—"
-    return [
-        "",
-        "## Applied repair",
+    return lines + [
         "",
         f"- **Transform:** `{repair.label}`",
         f"- **Outputs:** {outputs}",
@@ -98,6 +108,9 @@ def _angular_section(report: Report) -> list[str]:
             f"| b≈{s.nominal_b:g} | {s.count} | {s.electrostatic_energy:.1f} "
             f"| {kappa} | {dti} | {csd} | {len(s.duplicates)} |"
         )
+    for s in report.angular.shells:
+        if detail := s.angular_detail:
+            lines += ["", f"b={s.nominal_b:g} — {detail}"]
     return lines
 
 
@@ -105,6 +118,13 @@ def _drift_section(report: Report) -> list[str]:
     drift = report.b0_drift
     if drift is None:
         return []
+    if len(drift.indices) < 2:
+        return [
+            "",
+            "## b0 signal drift",
+            "",
+            "Not estimable with fewer than two b0 volumes.",
+        ]
     return [
         "",
         "## b0 signal drift",

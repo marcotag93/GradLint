@@ -57,7 +57,7 @@ impl Repair {
     #[must_use]
     pub fn force_from_best(table: &GradientTable, flip: &FlipResult) -> Option<Self> {
         let best = &flip.best;
-        if best.is_identity || is_antipodal_identity(&best.matrix) {
+        if flip.evidence.inconclusive || best.is_identity || is_antipodal_identity(&best.matrix) {
             return None;
         }
         Some(Self {
@@ -80,27 +80,44 @@ fn is_antipodal_identity(matrix: &[[f64; 3]; 3]) -> bool {
 /// a sibling `.bak` file (returned) so it is never silently lost.
 pub fn prepare_output(path: impl AsRef<Path>, in_place: bool) -> Result<Option<PathBuf>> {
     let path = path.as_ref();
-    if !path.exists() {
-        return Ok(None);
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if !meta.is_file() => {
+            return Err(Error::InvalidRepairRequest(format!(
+                "invalid output file: {}",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
     }
     if !in_place {
         return Err(Error::OutputExists {
             path: path.display().to_string(),
         });
     }
-    let backup = next_backup_path(path);
-    fs::rename(path, &backup)?;
+    let backup = next_backup_path(path)?;
+    fs::hard_link(path, &backup)?;
+    fs::remove_file(path)?;
     Ok(Some(backup))
 }
 
-fn next_backup_path(path: &Path) -> PathBuf {
+pub(crate) fn next_backup_path(path: &Path) -> Result<PathBuf> {
     let mut candidate = with_suffix(path, "bak");
     let mut n = 1u32;
-    while candidate.exists() {
+    while path_occupied(&candidate)? {
         candidate = with_suffix(path, &format!("bak.{n}"));
         n += 1;
     }
-    candidate
+    Ok(candidate)
+}
+
+fn path_occupied(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -151,6 +168,7 @@ mod tests {
         FlipResult {
             working_b: 1000.0,
             n_wm_voxels: 10,
+            evidence: Default::default(),
             mask_mean_fa: 0.4,
             ranking: vec![score(label, matrix, decision == Decision::Pass)],
             best: score(label, matrix, decision == Decision::Pass),
@@ -236,5 +254,14 @@ mod tests {
         let dir = tempdir().unwrap();
         let p = dir.path().join("new.bvec");
         assert!(prepare_output(&p, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn prepare_output_rejects_directory_without_in_place() {
+        let dir = tempdir().unwrap();
+        assert!(matches!(
+            prepare_output(dir.path(), false),
+            Err(Error::InvalidRepairRequest(_))
+        ));
     }
 }

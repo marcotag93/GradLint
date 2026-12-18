@@ -11,10 +11,10 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use gradlint_core::io::provenance::InputFile;
-use gradlint_core::io::{fsl, mrtrix};
-use gradlint_core::pipeline::{self, AuditOptions, RecomputeSpec};
-use gradlint_core::{bids_batch, GlyphData, GradientTable, Report, ShellConfig, VolumeInfo};
+use gradlint_core::io::output::{Destinations, Plan};
+use gradlint_core::io::source::Source;
+use gradlint_core::pipeline::{self, AuditOptions, RecomputeRequest};
+use gradlint_core::{bids_batch, GlyphData, Report, ShellConfig, VolumeInfo};
 
 #[pyfunction]
 fn version() -> &'static str {
@@ -31,9 +31,10 @@ fn build_features() -> Vec<&'static str> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (bvec=None, bval=None, grad=None, tolerance=0.05, b0_threshold=50.0, shell=None, strict=false, norm_tolerance=0.05, threads=None))]
+#[pyo3(signature = (bvec=None, bval=None, grad=None, tolerance=0.05, b0_threshold=50.0, shell=None, strict=false, norm_tolerance=0.05, threads=None, report_path=None, figures=None))]
 #[allow(clippy::too_many_arguments)]
 fn inspect(
+    py: Python<'_>,
     bvec: Option<String>,
     bval: Option<String>,
     grad: Option<String>,
@@ -43,25 +44,39 @@ fn inspect(
     strict: bool,
     norm_tolerance: f64,
     threads: Option<usize>,
+    report_path: Option<String>,
+    figures: Option<String>,
 ) -> PyResult<String> {
-    let execution = gradlint_core::Execution::new(threads).map_err(err)?;
-    let (table, inputs) = load_table(bvec.as_deref(), bval.as_deref(), grad.as_deref())?;
-    let report = execution
-        .run(|| {
+    py.allow_threads(move || -> gradlint_core::Result<_> {
+        let execution = gradlint_core::Execution::new(threads)?;
+        let source = source(&bvec, &bval, &grad)?;
+        let destinations = destinations(None, None, report_path, figures);
+        let (table, inputs) = source.read()?;
+        let report = execution.run(|| {
             pipeline::inspect(
                 &table,
                 inputs,
-                options(tolerance, b0_threshold, shell, 0.02, strict, norm_tolerance),
+                options(
+                    tolerance,
+                    b0_threshold,
+                    shell,
+                    None,
+                    0.02,
+                    strict,
+                    norm_tolerance,
+                ),
             )
-        })
-        .map_err(err)?;
-    to_json(&report)
+        })?;
+        emit(report, destinations)
+    })
+    .map_err(err)
 }
 
 #[pyfunction]
-#[pyo3(signature = (bvec=None, bval=None, grad=None, dwi=None, mask=None, tolerance=0.05, b0_threshold=50.0, shell=None, step=None, margin_threshold=0.02, strict=false, norm_tolerance=0.05, threads=None, apply_repair=false, force_repair=false, dry_run=false, in_place=false, out_bvec=None, out_bval=None, out_grad=None, provenance=None))]
+#[pyo3(signature = (bvec=None, bval=None, grad=None, dwi=None, mask=None, tolerance=0.05, b0_threshold=50.0, shell=None, step=None, margin_threshold=0.02, strict=false, norm_tolerance=0.05, threads=None, apply_repair=false, force_repair=false, dry_run=false, in_place=false, out_bvec=None, out_bval=None, out_grad=None, provenance=None, report_path=None, figures=None))]
 #[allow(clippy::too_many_arguments)]
 fn audit(
+    py: Python<'_>,
     bvec: Option<String>,
     bval: Option<String>,
     grad: Option<String>,
@@ -83,64 +98,64 @@ fn audit(
     out_bval: Option<String>,
     out_grad: Option<String>,
     provenance: Option<String>,
+    report_path: Option<String>,
+    figures: Option<String>,
 ) -> PyResult<String> {
-    let request = pipeline::RepairRequest {
-        bvec: out_bvec.map(Into::into),
-        bval: out_bval.map(Into::into),
-        mrtrix: out_grad.map(Into::into),
-        provenance: provenance.map(Into::into),
-        apply_repair,
-        force_repair,
-        dry_run,
-        in_place,
-    };
-    request.validate(dwi.is_some(), false, false).map_err(err)?;
-    let execution = gradlint_core::Execution::new(threads).map_err(err)?;
-    let (table, inputs) = load_table(bvec.as_deref(), bval.as_deref(), grad.as_deref())?;
-    let mut opts = options(
-        tolerance,
-        b0_threshold,
-        shell,
-        margin_threshold,
-        strict,
-        norm_tolerance,
-    );
-    let mut spec = None;
-    let data = match dwi.as_deref() {
-        Some(path) => {
-            let (volume, info) = gradlint_core::read_volume_with_info(path).map_err(err)?;
-            pipeline::apply_geometry(
-                &mut opts,
-                &info,
-                gradlint_core::frame_for(grad.is_some()),
-                step,
-            );
-            spec = request.resolve(gradlint_core::FrameMaps::resolve(
-                gradlint_core::frame_for(grad.is_some()),
-                &info,
-            ));
-            Some(volume)
-        }
-        None => None,
-    };
-    let mask = read_optional_mask(mask.as_deref())?;
-    let report = execution
-        .run(|| {
-            pipeline::audit_requested(
+    py.allow_threads(move || -> gradlint_core::Result<_> {
+        let request = pipeline::RepairRequest {
+            bvec: out_bvec.map(Into::into),
+            bval: out_bval.map(Into::into),
+            mrtrix: out_grad.map(Into::into),
+            provenance: provenance.map(Into::into),
+            apply_repair,
+            force_repair,
+            dry_run,
+            in_place,
+        };
+        request.validate(dwi.is_some(), false, false)?;
+        let execution = gradlint_core::Execution::new(threads)?;
+        let source = source(&bvec, &bval, &grad)?;
+        let mut destinations = destinations(dwi.as_deref(), mask.as_deref(), report_path, figures);
+        let (table, inputs) = source.read()?;
+        let mut opts = options(
+            tolerance,
+            b0_threshold,
+            shell,
+            step,
+            margin_threshold,
+            strict,
+            norm_tolerance,
+        );
+        opts.validate_inputs(&table, &inputs)?;
+        let mut spec = None;
+        let (data, info) = match dwi.as_deref() {
+            Some(path) => {
+                let (volume, info, _) = pipeline::read_dwi(path, &table, opts)?;
+                destinations.apply_geometry(&mut opts, &info, source.frame(), step);
+                spec = request.resolve(gradlint_core::FrameMaps::resolve(source.frame(), &info));
+                (Some(volume), Some(info))
+            }
+            None => (None, None),
+        };
+        let mask = pipeline::read_optional_mask(mask.as_deref(), info.as_ref(), &mut opts)?;
+        let report = execution.run(|| {
+            pipeline::audit_requested_to(
                 &table,
-                data.as_ref(),
+                data.as_ref().map(|d| d as &dyn gradlint_core::volume::Dwi),
                 mask.as_deref(),
                 inputs,
                 opts,
                 spec.as_ref(),
+                &destinations,
             )
-        })
-        .map_err(err)?;
-    to_json(&report.report)
+        })?;
+        to_json(&report.report)
+    })
+    .map_err(err)
 }
 
 #[pyfunction]
-#[pyo3(signature = (dwi, bvec=None, bval=None, grad=None, mask=None, tolerance=0.05, b0_threshold=50.0, shell=None, step=None, margin_threshold=0.02, strict=false, norm_tolerance=0.05, threads=None, apply_repair=false, force_repair=false, dry_run=false, in_place=false, out_bvec=None, out_bval=None, out_grad=None, provenance=None))]
+#[pyo3(signature = (dwi, bvec=None, bval=None, grad=None, mask=None, tolerance=0.05, b0_threshold=50.0, shell=None, step=None, margin_threshold=0.02, strict=false, norm_tolerance=0.05, threads=None, apply_repair=false, force_repair=false, dry_run=false, in_place=false, out_bvec=None, out_bval=None, out_grad=None, provenance=None, report_path=None, figures=None))]
 #[allow(clippy::too_many_arguments)]
 fn audit_with_glyphs(
     py: Python<'_>,
@@ -165,53 +180,55 @@ fn audit_with_glyphs(
     out_bval: Option<String>,
     out_grad: Option<String>,
     provenance: Option<String>,
+    report_path: Option<String>,
+    figures: Option<String>,
 ) -> PyResult<(String, Py<PyDict>)> {
-    let request = pipeline::RepairRequest {
-        bvec: out_bvec.map(Into::into),
-        bval: out_bval.map(Into::into),
-        mrtrix: out_grad.map(Into::into),
-        provenance: provenance.map(Into::into),
-        apply_repair,
-        force_repair,
-        dry_run,
-        in_place,
-    };
-    request.validate(true, false, false).map_err(err)?;
-    let execution = gradlint_core::Execution::new(threads).map_err(err)?;
-    let (table, inputs) = load_table(bvec.as_deref(), bval.as_deref(), grad.as_deref())?;
-    let (data, info) = gradlint_core::read_volume_with_info(&dwi).map_err(err)?;
-    let mut opts = options(
-        tolerance,
-        b0_threshold,
-        shell,
-        margin_threshold,
-        strict,
-        norm_tolerance,
-    );
-    pipeline::apply_geometry(
-        &mut opts,
-        &info,
-        gradlint_core::frame_for(grad.is_some()),
-        step,
-    );
-    let spec = request.resolve(gradlint_core::FrameMaps::resolve(
-        gradlint_core::frame_for(grad.is_some()),
-        &info,
-    ));
-    let mask = read_optional_mask(mask.as_deref())?;
-    let (report, glyphs) = execution
-        .run(|| {
-            pipeline::audit_requested_with_glyphs(
-                &table,
-                &data,
-                mask.as_deref(),
-                inputs,
-                opts,
-                spec.as_ref(),
-            )
+    let (json, glyphs, info) = py
+        .allow_threads(move || -> gradlint_core::Result<_> {
+            let request = pipeline::RepairRequest {
+                bvec: out_bvec.map(Into::into),
+                bval: out_bval.map(Into::into),
+                mrtrix: out_grad.map(Into::into),
+                provenance: provenance.map(Into::into),
+                apply_repair,
+                force_repair,
+                dry_run,
+                in_place,
+            };
+            request.validate(true, false, false)?;
+            let execution = gradlint_core::Execution::new(threads)?;
+            let source = source(&bvec, &bval, &grad)?;
+            let mut destinations = destinations(Some(&dwi), mask.as_deref(), report_path, figures);
+            let (table, inputs) = source.read()?;
+            let mut opts = options(
+                tolerance,
+                b0_threshold,
+                shell,
+                step,
+                margin_threshold,
+                strict,
+                norm_tolerance,
+            );
+            opts.validate_inputs(&table, &inputs)?;
+            let (data, info, _) = pipeline::read_dwi(&dwi, &table, opts)?;
+            destinations.apply_geometry(&mut opts, &info, source.frame(), step);
+            let spec = request.resolve(gradlint_core::FrameMaps::resolve(source.frame(), &info));
+            let mask = pipeline::read_optional_mask(mask.as_deref(), Some(&info), &mut opts)?;
+            let (report, glyphs) = execution.run(|| {
+                pipeline::audit_requested_with_glyphs_to(
+                    &table,
+                    &data,
+                    mask.as_deref(),
+                    inputs,
+                    opts,
+                    spec.as_ref(),
+                    &destinations,
+                )
+            })?;
+            Ok((to_json(&report.report)?, glyphs, info))
         })
         .map_err(err)?;
-    Ok((to_json(&report.report)?, glyph_payload(py, &glyphs, &info)?))
+    Ok((json, glyph_payload(py, &glyphs, &info)?))
 }
 
 /// One instrumented audit: returns the report JSON plus a per-stage wall-clock
@@ -219,9 +236,10 @@ fn audit_with_glyphs(
 /// The report is byte-identical to `audit`; only the timing instrumentation is
 /// added, so this drives the Python CLI's `--profile`.
 #[pyfunction]
-#[pyo3(signature = (dwi, bvec=None, bval=None, grad=None, mask=None, tolerance=0.05, b0_threshold=50.0, shell=None, step=None, margin_threshold=0.02, strict=false, norm_tolerance=0.05, threads=None))]
+#[pyo3(signature = (dwi, bvec=None, bval=None, grad=None, mask=None, tolerance=0.05, b0_threshold=50.0, shell=None, step=None, margin_threshold=0.02, strict=false, norm_tolerance=0.05, threads=None, report_path=None, figures=None))]
 #[allow(clippy::too_many_arguments)]
 fn audit_profiled(
+    py: Python<'_>,
     dwi: String,
     bvec: Option<String>,
     bval: Option<String>,
@@ -235,49 +253,52 @@ fn audit_profiled(
     strict: bool,
     norm_tolerance: f64,
     threads: Option<usize>,
+    report_path: Option<String>,
+    figures: Option<String>,
 ) -> PyResult<(String, HashMap<String, f64>)> {
-    let execution = gradlint_core::Execution::new(threads).map_err(err)?;
-    let (table, inputs) = load_table(bvec.as_deref(), bval.as_deref(), grad.as_deref())?;
-    let mut opts = options(
-        tolerance,
-        b0_threshold,
-        shell,
-        margin_threshold,
-        strict,
-        norm_tolerance,
-    );
-    let total = Instant::now();
-    let (data, info, read) = gradlint_core::read_volume_with_info_timed(&dwi).map_err(err)?;
-    pipeline::apply_geometry(
-        &mut opts,
-        &info,
-        gradlint_core::frame_for(grad.is_some()),
-        step,
-    );
-    let mask = read_optional_mask(mask.as_deref())?;
-    let (report, detect) = execution
-        .run(|| pipeline::audit_timed(&table, &data, mask.as_deref(), inputs, opts))
-        .map_err(err)?;
-    let total = total.elapsed().as_secs_f64();
-    let decompress = read.decompress.as_secs_f64();
-    let convert = read.convert.as_secs_f64();
-    let fit = detect.fit.as_secs_f64();
-    let coherence = detect.coherence.as_secs_f64();
-    let other = (total - decompress - convert - fit - coherence).max(0.0);
-    let profile = HashMap::from([
-        ("threads".to_string(), execution.num_threads() as f64),
-        ("decompress".to_string(), decompress),
-        ("convert".to_string(), convert),
-        ("fit".to_string(), fit),
-        ("coherence".to_string(), coherence),
-        ("other".to_string(), other),
-        ("total".to_string(), total),
-    ]);
-    Ok((to_json(&report)?, profile))
+    py.allow_threads(move || -> gradlint_core::Result<_> {
+        let execution = gradlint_core::Execution::new(threads)?;
+        let source = source(&bvec, &bval, &grad)?;
+        let mut destinations = destinations(Some(&dwi), mask.as_deref(), report_path, figures);
+        let (table, inputs) = source.read()?;
+        let mut opts = options(
+            tolerance,
+            b0_threshold,
+            shell,
+            step,
+            margin_threshold,
+            strict,
+            norm_tolerance,
+        );
+        opts.validate_inputs(&table, &inputs)?;
+        let total = Instant::now();
+        let (data, info, read) = pipeline::read_dwi(&dwi, &table, opts)?;
+        destinations.apply_geometry(&mut opts, &info, source.frame(), step);
+        let mask = pipeline::read_optional_mask(mask.as_deref(), Some(&info), &mut opts)?;
+        let (report, detect) = execution
+            .run(|| pipeline::audit_timed(&table, &data, mask.as_deref(), inputs, opts))?;
+        let total = total.elapsed().as_secs_f64();
+        let decompress = read.decompress.as_secs_f64();
+        let convert = read.convert.as_secs_f64();
+        let fit = detect.fit.as_secs_f64();
+        let coherence = detect.coherence.as_secs_f64();
+        let other = (total - decompress - convert - fit - coherence).max(0.0);
+        let profile = HashMap::from([
+            ("threads".to_string(), execution.num_threads() as f64),
+            ("decompress".to_string(), decompress),
+            ("convert".to_string(), convert),
+            ("fit".to_string(), fit),
+            ("coherence".to_string(), coherence),
+            ("other".to_string(), other),
+            ("total".to_string(), total),
+        ]);
+        Ok((emit(report, destinations)?, profile))
+    })
+    .map_err(err)
 }
 
 #[pyfunction]
-#[pyo3(signature = (dwi, bvec=None, bval=None, grad=None, mask=None, tolerance=0.05, b0_threshold=50.0, shell=None, step=None, margin_threshold=0.02, strict=false, norm_tolerance=0.05, threads=None))]
+#[pyo3(signature = (dwi, bvec=None, bval=None, grad=None, mask=None, tolerance=0.05, b0_threshold=50.0, shell=None, step=None, margin_threshold=0.02, strict=false, norm_tolerance=0.05, threads=None, report_path=None, figures=None))]
 #[allow(clippy::too_many_arguments)]
 fn audit_profiled_with_glyphs(
     py: Python<'_>,
@@ -294,59 +315,62 @@ fn audit_profiled_with_glyphs(
     strict: bool,
     norm_tolerance: f64,
     threads: Option<usize>,
+    report_path: Option<String>,
+    figures: Option<String>,
 ) -> PyResult<(String, HashMap<String, f64>, Py<PyDict>)> {
-    let execution = gradlint_core::Execution::new(threads).map_err(err)?;
-    let (table, inputs) = load_table(bvec.as_deref(), bval.as_deref(), grad.as_deref())?;
-    let mut opts = options(
-        tolerance,
-        b0_threshold,
-        shell,
-        margin_threshold,
-        strict,
-        norm_tolerance,
-    );
-    let total = Instant::now();
-    let (data, info, read) = gradlint_core::read_volume_with_info_timed(&dwi).map_err(err)?;
-    pipeline::apply_geometry(
-        &mut opts,
-        &info,
-        gradlint_core::frame_for(grad.is_some()),
-        step,
-    );
-    let mask = read_optional_mask(mask.as_deref())?;
-    let (report, detect, glyphs) = execution
-        .run(|| pipeline::audit_timed_with_glyphs(&table, &data, mask.as_deref(), inputs, opts))
+    let (json, profile, glyphs, info) = py
+        .allow_threads(move || -> gradlint_core::Result<_> {
+            let execution = gradlint_core::Execution::new(threads)?;
+            let source = source(&bvec, &bval, &grad)?;
+            let mut destinations = destinations(Some(&dwi), mask.as_deref(), report_path, figures);
+            let (table, inputs) = source.read()?;
+            let mut opts = options(
+                tolerance,
+                b0_threshold,
+                shell,
+                step,
+                margin_threshold,
+                strict,
+                norm_tolerance,
+            );
+            opts.validate_inputs(&table, &inputs)?;
+            let total = Instant::now();
+            let (data, info, read) = pipeline::read_dwi(&dwi, &table, opts)?;
+            destinations.apply_geometry(&mut opts, &info, source.frame(), step);
+            let mask = pipeline::read_optional_mask(mask.as_deref(), Some(&info), &mut opts)?;
+            let (report, detect, glyphs) = execution.run(|| {
+                pipeline::audit_timed_with_glyphs(&table, &data, mask.as_deref(), inputs, opts)
+            })?;
+            let total = total.elapsed().as_secs_f64();
+            let decompress = read.decompress.as_secs_f64();
+            let convert = read.convert.as_secs_f64();
+            let fit = detect.fit.as_secs_f64();
+            let coherence = detect.coherence.as_secs_f64();
+            let other = (total - decompress - convert - fit - coherence).max(0.0);
+            let profile = HashMap::from([
+                ("threads".to_string(), execution.num_threads() as f64),
+                ("decompress".to_string(), decompress),
+                ("convert".to_string(), convert),
+                ("fit".to_string(), fit),
+                ("coherence".to_string(), coherence),
+                ("other".to_string(), other),
+                ("total".to_string(), total),
+            ]);
+            Ok((emit(report, destinations)?, profile, glyphs, info))
+        })
         .map_err(err)?;
-    let total = total.elapsed().as_secs_f64();
-    let decompress = read.decompress.as_secs_f64();
-    let convert = read.convert.as_secs_f64();
-    let fit = detect.fit.as_secs_f64();
-    let coherence = detect.coherence.as_secs_f64();
-    let other = (total - decompress - convert - fit - coherence).max(0.0);
-    let profile = HashMap::from([
-        ("threads".to_string(), execution.num_threads() as f64),
-        ("decompress".to_string(), decompress),
-        ("convert".to_string(), convert),
-        ("fit".to_string(), fit),
-        ("coherence".to_string(), coherence),
-        ("other".to_string(), other),
-        ("total".to_string(), total),
-    ]);
-    Ok((
-        to_json(&report)?,
-        profile,
-        glyph_payload(py, &glyphs, &info)?,
-    ))
+    Ok((json, profile, glyph_payload(py, &glyphs, &info)?))
 }
 
 /// Audit every DWI under a BIDS root (shared `bids_batch` core path). Writes the
 /// per-run and dataset reports under `<root>/derivatives/gradlint/` and returns a
 /// small JSON summary (`status`, `exit_code`, `summary_path`, `results`) for the
-/// caller to print. The exit code blocks only on WARN.
+/// caller to print. Coverage and graded status both affect the exit code.
 #[pyfunction]
-#[pyo3(signature = (root, tolerance=0.05, b0_threshold=50.0, shell=None, step=None, margin_threshold=0.02, strict=false, norm_tolerance=0.05, threads=None))]
+#[pyo3(signature = (root, tolerance=0.05, b0_threshold=50.0, shell=None, step=None, margin_threshold=0.02, strict=false, norm_tolerance=0.05, threads=None, tsv=false))]
 #[allow(clippy::too_many_arguments)]
 fn audit_bids(
+    py: Python<'_>,
     root: String,
     tolerance: f64,
     b0_threshold: f64,
@@ -356,43 +380,34 @@ fn audit_bids(
     strict: bool,
     norm_tolerance: f64,
     threads: Option<usize>,
+    tsv: bool,
 ) -> PyResult<String> {
-    let execution = gradlint_core::Execution::new(threads).map_err(err)?;
-    let opts = options(
-        tolerance,
-        b0_threshold,
-        shell,
-        margin_threshold,
-        strict,
-        norm_tolerance,
-    );
-    let outcome = execution
-        .run(|| bids_batch::run(Path::new(&root), opts, step))
-        .map_err(err)?;
-    let results: Vec<_> = outcome
-        .items
-        .iter()
-        .map(|item| {
-            serde_json::json!({
-                "name": item.name,
-                "dwi": item.dwi.display().to_string(),
-                "status": item.status.label(),
-            })
-        })
-        .collect();
-    let summary = serde_json::json!({
-        "status": outcome.worst.label(),
-        "exit_code": outcome.worst.exit_code(),
-        "summary_path": outcome.summary_path.display().to_string(),
-        "results": results,
-    });
-    serde_json::to_string(&summary).map_err(err)
+    py.allow_threads(move || -> Result<_, String> {
+        let execution = gradlint_core::Execution::new(threads).map_err(message)?;
+        let opts = options(
+            tolerance,
+            b0_threshold,
+            shell,
+            None,
+            margin_threshold,
+            strict,
+            norm_tolerance,
+        );
+        let outcome = execution
+            .run(|| bids_batch::run_with_tsv(Path::new(&root), opts, step, tsv))
+            .map_err(message)?;
+        let mut summary = outcome.summary;
+        summary["summary_path"] = serde_json::json!(outcome.summary_path);
+        serde_json::to_string(&summary).map_err(message)
+    })
+    .map_err(err)
 }
 
 #[pyfunction]
-#[pyo3(signature = (dwi, bvec=None, bval=None, grad=None, mask=None, tolerance=0.05, b0_threshold=50.0, shell=None, step=None, margin_threshold=0.02, threads=None))]
+#[pyo3(signature = (dwi, bvec=None, bval=None, grad=None, mask=None, tolerance=0.05, b0_threshold=50.0, shell=None, step=None, margin_threshold=0.02, threads=None, report_path=None, figures=None, step_mm=None))]
 #[allow(clippy::too_many_arguments)]
 fn detect_flip(
+    py: Python<'_>,
     dwi: String,
     bvec: Option<String>,
     bval: Option<String>,
@@ -404,33 +419,38 @@ fn detect_flip(
     step: Option<f64>,
     margin_threshold: f64,
     threads: Option<usize>,
+    report_path: Option<String>,
+    figures: Option<String>,
+    step_mm: Option<f64>,
 ) -> PyResult<String> {
-    let execution = gradlint_core::Execution::new(threads).map_err(err)?;
-    let (table, inputs) = load_table(bvec.as_deref(), bval.as_deref(), grad.as_deref())?;
-    let (data, info) = gradlint_core::read_volume_with_info(&dwi).map_err(err)?;
-    let mut opts = options(
-        tolerance,
-        b0_threshold,
-        shell,
-        margin_threshold,
-        false,
-        0.05,
-    );
-    pipeline::apply_geometry(
-        &mut opts,
-        &info,
-        gradlint_core::frame_for(grad.is_some()),
-        step,
-    );
-    let mask = read_optional_mask(mask.as_deref())?;
-    let report = execution
-        .run(|| pipeline::detect(&table, &data, mask.as_deref(), inputs, opts))
-        .map_err(err)?;
-    to_json(&report)
+    py.allow_threads(move || -> gradlint_core::Result<_> {
+        let execution = gradlint_core::Execution::new(threads)?;
+        let source = source(&bvec, &bval, &grad)?;
+        let mut destinations = destinations(Some(&dwi), mask.as_deref(), report_path, figures);
+        let (table, inputs) = source.read()?;
+        let mut opts = options(
+            tolerance,
+            b0_threshold,
+            shell,
+            step,
+            margin_threshold,
+            false,
+            0.05,
+        );
+        opts.validate_inputs(&table, &inputs)?;
+        pipeline::validate_step_mm(step, step_mm)?;
+        let (data, info, _) = pipeline::read_detection_dwi(&dwi, &table, opts)?;
+        destinations.detection_geometry(&mut opts, &info, source.frame(), step, step_mm)?;
+        let mask = pipeline::read_optional_mask(mask.as_deref(), Some(&info), &mut opts)?;
+        let report =
+            execution.run(|| pipeline::detect(&table, &data, mask.as_deref(), inputs, opts))?;
+        emit(report, destinations)
+    })
+    .map_err(err)
 }
 
 #[pyfunction]
-#[pyo3(signature = (dwi, bvec=None, bval=None, grad=None, mask=None, tolerance=0.05, b0_threshold=50.0, shell=None, step=None, margin_threshold=0.02, threads=None))]
+#[pyo3(signature = (dwi, bvec=None, bval=None, grad=None, mask=None, tolerance=0.05, b0_threshold=50.0, shell=None, step=None, margin_threshold=0.02, threads=None, report_path=None, figures=None, step_mm=None))]
 #[allow(clippy::too_many_arguments)]
 fn detect_flip_with_glyphs(
     py: Python<'_>,
@@ -445,39 +465,48 @@ fn detect_flip_with_glyphs(
     step: Option<f64>,
     margin_threshold: f64,
     threads: Option<usize>,
+    report_path: Option<String>,
+    figures: Option<String>,
+    step_mm: Option<f64>,
 ) -> PyResult<(String, Py<PyDict>)> {
-    let execution = gradlint_core::Execution::new(threads).map_err(err)?;
-    let (table, inputs) = load_table(bvec.as_deref(), bval.as_deref(), grad.as_deref())?;
-    let (data, info) = gradlint_core::read_volume_with_info(&dwi).map_err(err)?;
-    let mut opts = options(
-        tolerance,
-        b0_threshold,
-        shell,
-        margin_threshold,
-        false,
-        0.05,
-    );
-    pipeline::apply_geometry(
-        &mut opts,
-        &info,
-        gradlint_core::frame_for(grad.is_some()),
-        step,
-    );
-    let mask = read_optional_mask(mask.as_deref())?;
-    let (report, glyphs) = execution
-        .run(|| pipeline::detect_with_glyphs(&table, &data, mask.as_deref(), inputs, opts))
+    let (json, glyphs, info) = py
+        .allow_threads(move || -> gradlint_core::Result<_> {
+            let execution = gradlint_core::Execution::new(threads)?;
+            let source = source(&bvec, &bval, &grad)?;
+            let mut destinations = destinations(Some(&dwi), mask.as_deref(), report_path, figures);
+            let (table, inputs) = source.read()?;
+            let mut opts = options(
+                tolerance,
+                b0_threshold,
+                shell,
+                step,
+                margin_threshold,
+                false,
+                0.05,
+            );
+            opts.validate_inputs(&table, &inputs)?;
+            pipeline::validate_step_mm(step, step_mm)?;
+            let (data, info, _) = pipeline::read_detection_dwi(&dwi, &table, opts)?;
+            destinations.detection_geometry(&mut opts, &info, source.frame(), step, step_mm)?;
+            let mask = pipeline::read_optional_mask(mask.as_deref(), Some(&info), &mut opts)?;
+            let (report, glyphs) = execution.run(|| {
+                pipeline::detect_with_glyphs(&table, &data, mask.as_deref(), inputs, opts)
+            })?;
+            Ok((emit(report, destinations)?, glyphs, info))
+        })
         .map_err(err)?;
-    Ok((to_json(&report)?, glyph_payload(py, &glyphs, &info)?))
+    Ok((json, glyph_payload(py, &glyphs, &info)?))
 }
 
 /// Opt-in b-value recovery from amplitude-encoded bvecs. Never reached from
 /// `audit`; returns a JSON before/after summary.
 #[pyfunction]
-#[pyo3(signature = (out_bvec, out_bval, bvec=None, bval=None, grad=None, out_grad=None, provenance=None, b0_threshold=50.0, dry_run=false, in_place=false, threads=None))]
+#[pyo3(signature = (out_bvec=None, out_bval=None, bvec=None, bval=None, grad=None, out_grad=None, provenance=None, b0_threshold=50.0, dry_run=false, in_place=false, threads=None, dwi=None))]
 #[allow(clippy::too_many_arguments)]
 fn recompute_bval(
-    out_bvec: String,
-    out_bval: String,
+    py: Python<'_>,
+    out_bvec: Option<String>,
+    out_bval: Option<String>,
     bvec: Option<String>,
     bval: Option<String>,
     grad: Option<String>,
@@ -487,62 +516,57 @@ fn recompute_bval(
     dry_run: bool,
     in_place: bool,
     threads: Option<usize>,
+    dwi: Option<String>,
 ) -> PyResult<String> {
-    let execution = gradlint_core::Execution::new(threads).map_err(err)?;
-    let (table, inputs) = load_table(bvec.as_deref(), bval.as_deref(), grad.as_deref())?;
-    let shell = ShellConfig {
-        b0_threshold,
-        tolerance: 0.05,
-    };
-    let spec = RecomputeSpec {
-        bvec: out_bvec.into(),
-        bval: out_bval.into(),
-        mrtrix: out_grad.map(Into::into),
-        provenance: provenance.map(Into::into),
-        dry_run,
-        in_place,
-    };
-    let out = execution
-        .run(|| pipeline::recompute_bval(&table, inputs, shell, &spec))
-        .map_err(err)?;
-    serde_json::to_string(&out.summary).map_err(err)
+    py.allow_threads(move || -> gradlint_core::Result<_> {
+        let execution = gradlint_core::Execution::new(threads)?;
+        let source = source(&bvec, &bval, &grad)?;
+        let shell = ShellConfig {
+            b0_threshold,
+            tolerance: 0.05,
+        };
+        let request = RecomputeRequest {
+            out_bvec: out_bvec.map(Into::into),
+            out_bval: out_bval.map(Into::into),
+            out_grad: out_grad.map(Into::into),
+            dwi: dwi.map(Into::into),
+            provenance: provenance.map(Into::into),
+            dry_run,
+            in_place,
+        };
+        let out = execution.run(|| pipeline::recompute_from_source(source, shell, request))?;
+        serde_json::to_string(&out.summary).map_err(Into::into)
+    })
+    .map_err(err)
 }
 
-fn load_table(
-    bvec: Option<&str>,
-    bval: Option<&str>,
-    grad: Option<&str>,
-) -> PyResult<(GradientTable, Vec<InputFile>)> {
-    if let Some(grad) = grad {
-        Ok((
-            mrtrix::read(grad).map_err(err)?,
-            vec![InputFile::of(grad).map_err(err)?],
-        ))
-    } else if let (Some(bvec), Some(bval)) = (bvec, bval) {
-        Ok((
-            fsl::read(bvec, bval).map_err(err)?,
-            vec![
-                InputFile::of(bvec).map_err(err)?,
-                InputFile::of(bval).map_err(err)?,
-            ],
-        ))
-    } else {
-        Err(PyValueError::new_err("provide bvec and bval, or grad"))
-    }
+fn source<'a>(
+    bvec: &'a Option<String>,
+    bval: &'a Option<String>,
+    grad: &'a Option<String>,
+) -> gradlint_core::Result<Source<'a>> {
+    Source::resolve(
+        bvec.as_deref().map(Path::new),
+        bval.as_deref().map(Path::new),
+        grad.as_deref().map(Path::new),
+    )
 }
 
 fn options(
     tolerance: f64,
     b0_threshold: f64,
     shell: Option<f64>,
+    step: Option<f64>,
     margin_threshold: f64,
     strict: bool,
     norm_tolerance: f64,
 ) -> AuditOptions {
     let mut options = AuditOptions::default();
-    options.shell.tolerance = tolerance;
-    options.shell.b0_threshold = b0_threshold;
-    options.flip.shell = options.shell;
+    options.flip.shell.tolerance = tolerance;
+    options.flip.shell.b0_threshold = b0_threshold;
+    if let Some(step) = step {
+        options.flip.coherence.step = step;
+    }
     options.flip.margin_threshold = margin_threshold;
     options.working_shell = shell;
     options.strict = strict;
@@ -550,47 +574,67 @@ fn options(
     options
 }
 
-fn read_optional_mask(path: Option<&str>) -> PyResult<Option<Vec<bool>>> {
-    match path {
-        Some(p) => Ok(Some(gradlint_core::read_mask(p).map_err(err)?)),
-        None => Ok(None),
-    }
-}
-
 fn glyph_payload(py: Python<'_>, glyphs: &GlyphData, info: &VolumeInfo) -> PyResult<Py<PyDict>> {
-    let nvox = glyphs.field.v1.len();
-    let mut v1 = Vec::with_capacity(nvox * 3 * size_of::<f32>());
-    for vector in &glyphs.field.v1 {
-        for &value in vector {
-            v1.extend_from_slice(&(value as f32).to_ne_bytes());
-        }
-    }
-    let fa = f32_bytes(glyphs.field.fa.iter().copied());
-    let s0 = f32_bytes(glyphs.field.s0.iter().copied());
-    let mask: Vec<u8> = glyphs.mask.iter().map(|&keep| u8::from(keep)).collect();
     let payload = PyDict::new(py);
     payload.set_item("shape", glyphs.field.shape)?;
     payload.set_item("affine", info.affine)?;
     payload.set_item("voxel_sizes", info.voxel_sizes)?;
     payload.set_item("frame_map", glyphs.frame_map)?;
-    payload.set_item("v1", PyBytes::new(py, &v1))?;
-    payload.set_item("fa", PyBytes::new(py, &fa))?;
-    payload.set_item("s0", PyBytes::new(py, &s0))?;
-    payload.set_item("mask", PyBytes::new(py, &mask))?;
+    payload.set_item("v1", f32_bytes(py, glyphs.field.v1.as_flattened())?)?;
+    payload.set_item("fa", f32_bytes(py, &glyphs.field.fa)?)?;
+    payload.set_item("s0", f32_bytes(py, &glyphs.field.s0)?)?;
+    let mask = PyBytes::new_with(py, glyphs.mask.len(), |bytes| {
+        for (byte, &keep) in bytes.iter_mut().zip(&glyphs.mask) {
+            *byte = u8::from(keep);
+        }
+        Ok(())
+    })?;
+    payload.set_item("mask", mask)?;
     Ok(payload.unbind())
 }
 
-fn f32_bytes(values: impl Iterator<Item = f64>) -> Vec<u8> {
-    let (lower, _) = values.size_hint();
-    let mut bytes = Vec::with_capacity(lower * size_of::<f32>());
-    for value in values {
-        bytes.extend_from_slice(&(value as f32).to_ne_bytes());
-    }
-    bytes
+fn f32_bytes<'py>(py: Python<'py>, values: &[f64]) -> PyResult<Bound<'py, PyBytes>> {
+    PyBytes::new_with(py, values.len() * size_of::<f32>(), |bytes| {
+        for (chunk, &value) in bytes
+            .as_chunks_mut::<{ size_of::<f32>() }>()
+            .0
+            .iter_mut()
+            .zip(values)
+        {
+            *chunk = (value as f32).to_ne_bytes();
+        }
+        Ok(())
+    })
 }
 
-fn to_json(report: &Report) -> PyResult<String> {
-    serde_json::to_string(report).map_err(err)
+fn destinations(
+    dwi: Option<&str>,
+    mask: Option<&str>,
+    report: Option<String>,
+    figures: Option<String>,
+) -> Destinations {
+    Destinations {
+        dwi: dwi.map(Into::into),
+        mask: mask.map(Into::into),
+        report: report.map(Into::into),
+        figures: figures.map(Into::into),
+        compact: true,
+        image: None,
+    }
+}
+
+fn emit(mut report: Report, mut destinations: Destinations) -> gradlint_core::Result<String> {
+    report.image = destinations.image.take();
+    destinations.emit(&report, Plan::new(&report.inputs))?;
+    to_json(&report)
+}
+
+fn to_json(report: &Report) -> gradlint_core::Result<String> {
+    serde_json::to_string(report).map_err(Into::into)
+}
+
+fn message(error: impl std::fmt::Display) -> String {
+    error.to_string()
 }
 
 fn err<E: std::fmt::Display>(error: E) -> PyErr {

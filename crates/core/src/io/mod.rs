@@ -3,7 +3,9 @@
 pub mod bids;
 pub mod fsl;
 pub mod mrtrix;
+pub mod output;
 pub mod provenance;
+pub mod source;
 
 /// Decimal places for gradient direction components in FSL/MRtrix output.
 /// Fixed precision keeps tables tidy and tool-agnostic, matching the `%.6f`

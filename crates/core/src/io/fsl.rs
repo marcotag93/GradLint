@@ -12,10 +12,25 @@ use crate::gradient::GradientTable;
 pub fn read(bvec_path: impl AsRef<Path>, bval_path: impl AsRef<Path>) -> Result<GradientTable> {
     let bvec_path = bvec_path.as_ref();
     let bval_path = bval_path.as_ref();
-    let bvals = parse_floats(&fs::read_to_string(bval_path)?, bval_path)?;
-    let rows = parse_rows(&fs::read_to_string(bvec_path)?, bvec_path)?;
+    Ok(read_contents(bvec_path, bval_path)?.0)
+}
+
+pub(super) fn read_contents(
+    bvec_path: &Path,
+    bval_path: &Path,
+) -> Result<(GradientTable, String, String)> {
+    let val = fs::read_to_string(bval_path)?;
+    let bvals = parse_floats(&val, bval_path, None)?;
+    let vec = fs::read_to_string(bvec_path)?;
+    let rows = parse_rows(&vec, bvec_path)?;
     let directions = to_directions(&rows, bvals.len(), bvec_path)?;
-    GradientTable::new(directions, bvals)
+    let table = GradientTable::from_source(
+        directions,
+        bvals,
+        &bvec_path.to_string_lossy(),
+        &bval_path.to_string_lossy(),
+    )?;
+    Ok((table, vec, val))
 }
 
 /// Write an FSL gradient table to `bvec` (3xN) and `bval` files.
@@ -24,6 +39,16 @@ pub fn write(
     bval_path: impl AsRef<Path>,
     table: &GradientTable,
 ) -> Result<()> {
+    use super::output::{Plan, Policy};
+    let (bvec, bval) = encode(table);
+    let mut plan = Plan::default();
+    plan.add(bvec_path.as_ref(), bvec, Policy::Refresh);
+    plan.add(bval_path.as_ref(), bval, Policy::Refresh);
+    plan.commit()?;
+    Ok(())
+}
+
+pub(crate) fn encode(table: &GradientTable) -> (Vec<u8>, Vec<u8>) {
     let axis_row = |axis: usize| {
         table
             .directions
@@ -33,19 +58,26 @@ pub fn write(
             .join(" ")
     };
     let bvec = format!("{}\n{}\n{}\n", axis_row(0), axis_row(1), axis_row(2));
-    fs::write(bvec_path, bvec)?;
 
     let bval: Vec<String> = table.bvals.iter().map(ToString::to_string).collect();
-    fs::write(bval_path, format!("{}\n", bval.join(" ")))?;
-    Ok(())
+    (
+        bvec.into_bytes(),
+        format!("{}\n", bval.join(" ")).into_bytes(),
+    )
 }
 
-fn parse_floats(text: &str, path: &Path) -> Result<Vec<f64>> {
+fn parse_floats(text: &str, path: &Path, row: Option<usize>) -> Result<Vec<f64>> {
     text.split_whitespace()
-        .map(|tok| {
+        .enumerate()
+        .map(|(i, tok)| {
             tok.parse::<f64>().map_err(|_| Error::Parse {
                 path: path.display().to_string(),
-                reason: format!("invalid number: {tok:?}"),
+                reason: match row {
+                    Some(line) => {
+                        format!("line {line}, column {}: invalid component {tok:?}", i + 1)
+                    }
+                    None => format!("volume {}: invalid b-value {tok:?}", i + 1),
+                },
             })
         })
         .collect()
@@ -53,8 +85,9 @@ fn parse_floats(text: &str, path: &Path) -> Result<Vec<f64>> {
 
 fn parse_rows(text: &str, path: &Path) -> Result<Vec<Vec<f64>>> {
     text.lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|line| parse_floats(line, path))
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, line)| parse_floats(line, path, Some(i + 1)))
         .collect()
 }
 

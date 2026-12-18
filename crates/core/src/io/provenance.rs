@@ -1,7 +1,6 @@
 //! Schema-versioned provenance log written alongside repaired outputs.
 
-use std::fs::{self, File};
-use std::io::BufWriter;
+use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -47,14 +46,58 @@ impl InputFile {
     /// Hash a file's contents with SHA-256.
     pub fn of(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let data = fs::read(path)?;
-        let digest = Sha256::digest(&data);
-        Ok(Self {
+        Ok(Self::from_bytes(path, &fs::read(path)?))
+    }
+
+    pub(super) fn from_bytes(path: &Path, data: &[u8]) -> Self {
+        let digest = Sha256::digest(data);
+        Self {
             path: path.display().to_string(),
             sha256: hex(&digest),
             bytes: data.len() as u64,
-        })
+        }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageFile {
+    pub identifier: String,
+    pub bytes: Option<u64>,
+    pub sha256: Option<String>,
+}
+
+impl ImageFile {
+    pub(crate) fn new(path: &Path) -> Self {
+        Self {
+            identifier: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            bytes: fs::metadata(path).ok().map(|m| m.len()),
+            sha256: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageContext {
+    pub dwi: ImageFile,
+    pub mask: Option<ImageFile>,
+    pub mask_source: String,
+    pub input_format: String,
+    pub affine_source: String,
+    pub affine_determinant_sign: f64,
+    pub affine: [[f64; 4]; 4],
+    pub shape: Vec<usize>,
+    pub voxel_sizes: [f64; 3],
+    pub spatial_unit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_voxels: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_mm: Option<f64>,
+    pub margin_threshold: f64,
+    pub fa_threshold: Option<f64>,
 }
 
 /// Machine-readable record of what gradlint inspected and changed.
@@ -66,6 +109,8 @@ pub struct Provenance {
     /// RFC 3339 UTC timestamp of when the record was created.
     pub timestamp: String,
     pub inputs: Vec<InputFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageContext>,
     /// b-value / shell QC of the detected scheme.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shells: Option<ShellSummary>,
@@ -98,6 +143,7 @@ impl Provenance {
             tool_version: crate::version().to_string(),
             timestamp: now_rfc3339(),
             inputs,
+            image: None,
             shells: None,
             angular: None,
             flip: None,
@@ -143,8 +189,14 @@ impl Provenance {
 
 /// Write a provenance record as pretty-printed JSON.
 pub fn write(path: impl AsRef<Path>, provenance: &Provenance) -> Result<()> {
-    let writer = BufWriter::new(File::create(path)?);
-    serde_json::to_writer_pretty(writer, provenance)?;
+    use crate::io::output::{Plan, Policy};
+    let mut plan = Plan::new(provenance.inputs.as_slice());
+    plan.add(
+        path.as_ref(),
+        serde_json::to_vec_pretty(provenance)?,
+        Policy::Refresh,
+    );
+    plan.commit()?;
     Ok(())
 }
 
@@ -217,6 +269,7 @@ mod tests {
         let flip = FlipResult {
             working_b: 1000.0,
             n_wm_voxels: 5,
+            evidence: Default::default(),
             mask_mean_fa: 0.4,
             ranking: vec![s.clone()],
             best: s.clone(),

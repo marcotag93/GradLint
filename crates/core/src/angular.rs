@@ -41,6 +41,14 @@ pub struct DuplicatePair {
     pub antipodal: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sampling {
+    FullSphere,
+    HalfSphere,
+    Imbalanced,
+}
+
 /// Angular metrics for a single non-b0 shell.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShellAngular {
@@ -54,6 +62,16 @@ pub struct ShellAngular {
     pub meets_dti_recommended: bool,
     pub meets_csd_minimum: bool,
     pub duplicates: Vec<DuplicatePair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_resultant_length: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<Sampling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_directions: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l_max: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sh_condition_number: Option<f64>,
 }
 
 /// Angular QC across all non-b0 shells.
@@ -64,12 +82,17 @@ pub struct AngularSummary {
 }
 
 /// Run angular QC per shell over the unit-normalized directions.
-#[must_use]
 pub fn analyze(
     table: &GradientTable,
     shell_config: ShellConfig,
     config: AngularConfig,
-) -> AngularSummary {
+) -> crate::Result<AngularSummary> {
+    shell_config.validate()?;
+    table.validate(
+        "gradient table",
+        "gradient table",
+        Some(shell_config.b0_threshold),
+    )?;
     let unit = table.normalized(shell_config.b0_threshold);
     let shells = detect_shells(&table.bvals, shell_config);
     let shell_metrics = shells
@@ -77,24 +100,46 @@ pub fn analyze(
         .filter(|s| !s.is_b0)
         .map(|s| analyze_shell(&unit.directions, s, config))
         .collect();
-    AngularSummary {
+    Ok(AngularSummary {
         duplicate_angle_deg: config.duplicate_angle_deg,
         shells: shell_metrics,
-    }
+    })
 }
 
 fn analyze_shell(unit_dirs: &[[f64; 3]], shell: &Shell, config: AngularConfig) -> ShellAngular {
     let dirs: Vec<[f64; 3]> = shell.indices.iter().map(|&i| unit_dirs[i]).collect();
     let count = dirs.len();
+    let (duplicates, unique) = duplicate_pairs(&shell.indices, &dirs, config.duplicate_angle_deg);
+    let sum = dirs.iter().copied().fold([0.0; 3], add);
+    let length = norm(sum);
+    let resultant = (length / count as f64).min(1.0);
+    let condition_number = design_condition_number(&dirs);
+    let sampling = if condition_number.is_none() {
+        Sampling::Imbalanced
+    } else if resultant <= 0.1 {
+        Sampling::FullSphere
+    } else if (0.4..=0.6).contains(&resultant)
+        && dirs.iter().all(|&d| dot(d, sum) >= -0.05 * length)
+    {
+        Sampling::HalfSphere
+    } else {
+        Sampling::Imbalanced
+    };
+    let (l_max, condition) = sh_support(&dirs, unique);
     ShellAngular {
         nominal_b: shell.nominal_b,
         count,
         electrostatic_energy: electrostatic_energy(&dirs),
-        condition_number: design_condition_number(&dirs),
+        condition_number,
         meets_dti_minimum: count >= DTI_MIN_DIRECTIONS,
         meets_dti_recommended: count >= DTI_RECOMMENDED_DIRECTIONS,
         meets_csd_minimum: count >= CSD_MIN_DIRECTIONS,
-        duplicates: duplicate_pairs(&shell.indices, &dirs, config.duplicate_angle_deg),
+        duplicates,
+        mean_resultant_length: Some(resultant),
+        sampling: Some(sampling),
+        unique_directions: Some(unique),
+        l_max: Some(l_max),
+        sh_condition_number: Some(condition),
     }
 }
 
@@ -133,14 +178,76 @@ pub fn design_condition_number(dirs: &[[f64; 3]]) -> Option<f64> {
     }
 }
 
-fn duplicate_pairs(indices: &[usize], dirs: &[[f64; 3]], threshold_deg: f64) -> Vec<DuplicatePair> {
+fn sh_support(dirs: &[[f64; 3]], unique: usize) -> (usize, f64) {
+    const MAX_CONDITION: f64 = 10.0;
+    let orders = [(8, 45), (6, 28), (4, 15), (2, 6)];
+    let Some(&(max_degree, columns)) = orders.iter().find(|&&(_, n)| n <= unique) else {
+        return (0, 1.0);
+    };
+    let mut design = DMatrix::zeros(dirs.len(), columns);
+    for (row, &[x, y, z]) in dirs.iter().enumerate() {
+        // Real orthonormal SH up to a common scale. (x + iy)^m includes sin(theta)^m.
+        let (mut re, mut im) = (1.0, 0.0);
+        let mut diagonal = 1.0;
+        for m in 0..=max_degree {
+            let (mut previous, mut current) = (0.0, diagonal);
+            for l in m..=max_degree {
+                if l % 2 == 0 {
+                    let center = l * (l + 1) / 2;
+                    design[(row, center + m)] = current * re;
+                    if m > 0 {
+                        design[(row, center - m)] = current * im;
+                    }
+                }
+                let a = (2 * l + 1) as f64;
+                let b = ((l + 1 - m) * (l + 1 + m)) as f64;
+                let forward = (a * (a + 2.0) / b).sqrt();
+                let back = if l == m {
+                    0.0
+                } else {
+                    ((a + 2.0) * ((l - m) * (l + m)) as f64 / ((a - 2.0) * b)).sqrt()
+                };
+                (previous, current) = (current, forward * z * current - back * previous);
+            }
+            (re, im) = (x * re - y * im, y * re + x * im);
+            diagonal *= if m == 0 {
+                3.0_f64.sqrt()
+            } else {
+                ((2 * m + 3) as f64 / (2 * m + 2) as f64).sqrt()
+            };
+        }
+    }
+    let gram = design.tr_mul(&design);
+    for (degree, n) in orders {
+        if n <= columns {
+            let eigen = gram.view((0, 0), (n, n)).symmetric_eigenvalues();
+            if eigen.min() > 0.0 {
+                let condition = (eigen.max() / eigen.min()).sqrt();
+                if condition <= MAX_CONDITION {
+                    return (degree, condition);
+                }
+            }
+        }
+    }
+    (0, 1.0)
+}
+
+fn duplicate_pairs(
+    indices: &[usize],
+    dirs: &[[f64; 3]],
+    threshold_deg: f64,
+) -> (Vec<DuplicatePair>, usize) {
     let cos_threshold = threshold_deg.to_radians().cos();
     let mut pairs = Vec::new();
+    let mut retained = vec![true; dirs.len()];
     for i in 0..dirs.len() {
         for j in (i + 1)..dirs.len() {
             let d = dot(dirs[i], dirs[j]);
             let abs = d.abs().min(1.0);
             if abs > cos_threshold {
+                if retained[i] {
+                    retained[j] = false;
+                }
                 pairs.push(DuplicatePair {
                     i: indices[i],
                     j: indices[j],
@@ -150,7 +257,7 @@ fn duplicate_pairs(indices: &[usize], dirs: &[[f64; 3]], threshold_deg: f64) -> 
             }
         }
     }
-    pairs
+    (pairs, retained.into_iter().filter(|&keep| keep).count())
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -223,7 +330,7 @@ mod tests {
             [0.0, 0.9997, 0.0262],
         ];
         let indices = [3, 5, 7, 9];
-        let pairs = duplicate_pairs(&indices, &dirs, 5.0);
+        let (pairs, _) = duplicate_pairs(&indices, &dirs, 5.0);
         assert_eq!(pairs.len(), 2);
         let anti = pairs.iter().find(|p| p.antipodal).unwrap();
         assert_eq!((anti.i, anti.j), (3, 5));
@@ -238,7 +345,7 @@ mod tests {
         let mut bvals = vec![0.0];
         bvals.extend([1000.0; 6]);
         let table = GradientTable::new(directions, bvals).unwrap();
-        let summary = analyze(&table, ShellConfig::default(), AngularConfig::default());
+        let summary = analyze(&table, ShellConfig::default(), AngularConfig::default()).unwrap();
         assert_eq!(summary.shells.len(), 1);
         let shell = &summary.shells[0];
         assert_eq!(shell.count, 6);
@@ -254,7 +361,7 @@ mod tests {
         let mut bvals = vec![0.0];
         bvals.extend([1000.0; 6]);
         let table = GradientTable::new(directions, bvals).unwrap();
-        let summary = analyze(&table, ShellConfig::default(), AngularConfig::default());
+        let summary = analyze(&table, ShellConfig::default(), AngularConfig::default()).unwrap();
         let json = serde_json::to_string(&summary).unwrap();
         let back: AngularSummary = serde_json::from_str(&json).unwrap();
         assert_eq!(summary, back);

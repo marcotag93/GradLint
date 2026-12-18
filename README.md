@@ -21,7 +21,7 @@ are never modified in place unless explicitly requested.
 
 ## 👤 Author
 
-**Marco Tagliaferri** — *PhD Candidate in Neuroscience*
+**Marco Tagliaferri, PhD**
 🏛️ [Center for Mind/Brain Sciences (CIMeC)](https://www.cimec.unitn.it/), University of Trento, Italy
 [![Email](https://img.shields.io/badge/Email-marco.tagliaferri%40unitn.it-D14836?style=flat&logo=gmail&logoColor=white)](mailto:marco.tagliaferri@unitn.it)
 [![Email](https://img.shields.io/badge/Email-marco.tagliaferri93%40gmail.com-D14836?style=flat&logo=gmail&logoColor=white)](mailto:marco.tagliaferri93@gmail.com)
@@ -75,7 +75,7 @@ the wheel. The published wheels are pure-Rust and need no C toolchain.
 ### Build from source
 
 The build backend is [maturin](https://www.maturin.rs/) (pulled in automatically), so a
-Rust toolchain (≥ 1.74) is the only prerequisite:
+Rust toolchain (≥ 1.88) is the only prerequisite:
 
 ```bash
 pip install ./crates/py
@@ -167,181 +167,114 @@ safe to pipe.
 
 ### Outcomes
 
-For `audit`, exit `0` allows continuation; exit `3` requires review.
+For `audit`, exit `0` continues the pipeline, exit `3` stops for review, and exit `1` indicates an input or I/O error.
 
 | Verdict | Exit | Meaning |
 | --- | --- | --- |
-| **PASS** | `0` | No orientation correction needed. |
-| **WARN** | `3`; `0` if corrected | Correction withheld or scheme-quality warning. |
-| **FLAG** | `0` | Confident flip; authorized correction written. |
+| **PASS** | `0` | No signed axis-permutation error detected, or scheme-only QC passed without a DWI. |
+| **WARN** | `3`; `0` if corrected | Correction withheld, inconclusive evidence, or scheme-quality warning. |
+| **FLAG** | `0` | Confident flip detected and authorized correction written. |
 
-Writing requires `--apply-repair`; a thin-margin WARN also needs `--force-repair`.
-Without consent, nonidentity proposals return WARN/exit `3`; `flip.decision`
-retains the detector result. Verify volume-to-gradient pairing before applying
-corrections: GradLint cannot exclude reordering errors.
+**Consent & specificity.** Detection is specificity-first: ambiguous margins (below `--margin-threshold`, default `0.02` = 2%) emit `WARN` rather than auto-repairing.
 
-A false repair on good data is the worst outcome, so detection is deliberately
-specificity-first: when the margin is ambiguous GradLint emits WARN rather than an
-automatic repair.
+- Writing requires `--apply-repair`; a thin-margin `WARN` also requires `--force-repair`. Without write consent — or with `--dry-run` — non-identity proposals return `WARN` (exit `3`) while `flip.decision` retains `FLAG` or `WARN`.
+- `detect-flip` is diagnostic only (exits `0`, never writes, skips scheme gates).
+- Verify volume-to-gradient pairing before applying corrections: GradLint evaluates the 48 discrete signed axis permutations (`±C` as one convention), not arbitrary preprocessing rotations or intra-shell reordering.
+- Missing usable tensor fits or coherence samples exits `1`. Zero coherence or a tie between distinct conventions yields an inconclusive `WARN` that `--force-repair` cannot override.
 
-`--margin-threshold F` sets the relative margin for a FLAG decision (default
-`0.02` = 2%; `0.005` = 0.5%) in `audit` and `detect-flip`, including
-BIDS audits. Higher values withhold more repairs as WARN; lower values permit
-more FLAG decisions without changing the candidate ranking. Nondefault values
-are recorded in `report.json` and shown in the margin figure so saved reports
-can be interpreted correctly.
+**Checks & safeguards** (structured in `report.json` under `checks`, `notes`, `signal_bvalue`, `norm_stats`, and `image`):
 
-The `FLAG` verdict marks a flagged gradient table, not a tool failure. It is the
-verdict everywhere — terminal, rendered reports, and the `report.json` `status`
-field when an authorized FLAG correction is written, with exit code `0`.
-Use the corrected outputs in downstream steps. Without write consent, `audit`
-returns overall WARN/exit `3` for a nonidentity proposal, including in BIDS and
-profiled runs; `flip.decision` still records FLAG or WARN. `detect-flip` remains
-a diagnostic-only command; use `audit` for the
-complete pipeline gate.
-
-**Masks.** Flip detection is most sensitive over white matter. With no `--mask`, GradLint
-derives a foreground-gated FA white-matter proxy automatically. A supplied `--mask` is
-used as-is; a focused WM (FA-thresholded) mask gives a wider detection margin than a loose
-whole-brain mask. A mask whose grid does not match the DWI, or a gradient table whose
-direction count differs from the number of DWI volumes, is rejected with a clear error —
-GradLint never fits on mismatched inputs.
-
-**Scheme quality.** Beyond flip detection, every `inspect`/`audit` emits advisory notes
-for scheme issues (too few directions, an ill-conditioned DTI design matrix, duplicate
-directions, non-integer b-values, b0 drift). These are advisory by default — the verdict
-follows the flip decision. Pass `--strict` to gate on them: a *severe* scheme issue then
-promotes PASS to WARN (it never changes a flip verdict, so it cannot trigger a repair).
-
-**Amplitude-encoded bvecs.** Some exports leave the b-vector columns non-unit-length, with
-the b-value hidden in the vector norm (`b ∝ |g|²`) while the `bval` file holds only a single
-nominal value. Trusting that `bval` silently corrupts downstream tensors. GradLint reports
-the non-b0 unit-norm statistics (count, fraction, min/max/mean norm) in the JSON, and when a
-majority of non-b0 directions deviate from unit length it raises **WARN** (with `--strict`, a
-hard error and non-zero exit) naming the likely cause. GradLint does **not** auto-correct it;
-recover the b-values explicitly with `recompute-bval` (below). The `--norm-tolerance` flag
-tunes the per-direction deviation threshold (default `0.05`).
-
-**Frame handling (FSL ↔ MRtrix).** Each gradient format is interpreted in its own stored
-frame: FSL `bvec` is image-relative (with the affine-determinant x-flip convention), MRtrix
-`.b` is in world/scanner coordinates. `audit --apply-repair` reads the input in its own frame, detects the
-flip there, and emits **each requested output in that format's correct frame**, converting
-across formats through the image affine. So you can feed `--bvec/--bval` and ask for
-`--out-grad` (a true world `.b`), or feed `--grad` and ask for `--out-bvec` (a true FSL bvec),
-and both are correct — matching MRtrix's own `mrinfo -export_grad_{mrtrix,fsl}`. Same-format
-output is numerically unchanged. `--dwi` (required when requesting repair) supplies the
-affine. When the image's FSL and world frames genuinely diverge (positive determinant
-with a multi-axis rotation, e.g. `diag(-2,-2,2)`), an advisory note is added so a
-cross-format hand-off is not applied blindly. (`recompute-bval` takes no image and so
-keeps same-format output.)
+| Check / Area | Behavior |
+| --- | --- |
+| **Report scope (`checks`)** | Optional schema-1 block recording `scheme`, `nifti_geometry`, `volume_count`, `discrete_48`, `signal_bvalue`, and `repair_write` (`executed`, `not_requested`, `unsupported`, or `inconclusive`). Cross-shell concordance, preprocessing rotations, and intra-shell order are marked `unsupported`. |
+| **Geometry, masks & fit** | Requires a 4-D DWI with valid orthogonal NIfTI `sform`/`qform` (`sform` preferred; missing/singular/sheared headers fail) and a rank-7 DTI fit. Conflicting `sform`/`qform` handedness notes the mismatch and blocks repair (including `--dry-run`). Without `--mask`, GradLint builds an Otsu foreground-gated FA white-matter proxy; supplied 3-D/4-D masks are used as-is and must match the DWI grid and physical corners (no resampling; mismatched grids or volume counts exit `1`). |
+| **Scheme & angular QC** | Advisory by default: checks shells, b0 drift (requires ≥ 2 b0s), DTI conditioning, duplicates, per-shell polarity balance (`full_sphere`/`half_sphere`/`imbalanced` for eddy review), unique axes, and even SH `l_max` (for CSD review). `--strict` promotes *severe* scheme findings (`PASS → WARN`) without affecting flip verdicts. |
+| **Signal & b-values** | Advisory across all DWI volumes (sampled foreground medians, 0-based indices): flags nonpositive/dropped signal, abnormal b0 jumps/deviations, and DWI/shell attenuation inversions. Never alters verdicts, repairs, or exit codes, even under `--strict`. |
+| **Amplitude-encoded bvecs** | When > 50% of non-b0 vectors deviate from unit length (`--norm-tolerance`, default `0.05`), `audit` emits `WARN` and blocks orientation repair (`amplitude_blocked`; `--strict` exits `1`). Recover b-values explicitly with `recompute-bval`. |
+| **FSL ↔ MRtrix frames** | FSL `bvec` (image-relative, determinant x-flip) and MRtrix `.b` (world) are analyzed natively and converted through the image affine on cross-format output (`--out-grad` / `--out-bvec`), matching `mrinfo`. Divergent frames add an advisory note. |
+| **Input & write safety** | Rejects empty, non-finite, or negative tables, mixed/partial gradient inputs, and path collisions across inputs, outputs, reports, provenance, figures, and `.bak` backups before writing; stages files beside destinations before publishing. |
 
 ### Options
 
-All options are long form: value-taking options are `--name value`, switches are bare
-`--name`, and they combine on one command line as in the examples above. Run
-`gradlint --help`, or `gradlint <command> --help`, for the authoritative per-command list.
+All options are long form (`--name value` or `--name`; abbreviations disabled). Run `gradlint --help` or `gradlint <command> --help` for per-command usage.
 
-**Gradient input** (one is required):
+**Inputs:**
 
-- `--bvec FILE --bval FILE` — FSL-style gradient table.
-- `--grad FILE` — MRtrix `.b` gradient table (used instead of `--bvec`/`--bval`).
+- `--bvec FILE --bval FILE` — FSL gradient table (use either this pair or `--grad`).
+- `--grad FILE` — MRtrix `.b` gradient table (`x y z b`).
+- `--dwi FILE` — 4-D DWI NIfTI (`.nii`/`.nii.gz`); required for flip detection, optional header-only on `recompute-bval`.
+- `--mask FILE` — optional 3-D/4-D brain or WM mask (a WM mask yields wider margins).
 
-**Image input** (`audit`, `detect-flip`):
+**Scheme & detection tuning:**
 
-- `--dwi FILE` — the diffusion-weighted NIfTI (`.nii` or `.nii.gz`).
-- `--mask FILE` — optional brain/WM mask; a WM mask gives the most sensitive detection.
+- `--tolerance F` — relative shell-clustering tolerance (default `0.05`).
+- `--b0-threshold F` — maximum b-value treated as b0 (default `50`).
+- `--shell B` — working shell for the DTI fit (default: auto near `b = 1000`).
+- `--step VOXELS` — coherence sampling step in voxels (`audit`/`detect-flip`; default: auto ≈ 4 mm).
+- `--step-mm MM` — *experimental* physical step in mm (`detect-flip` only; mutually exclusive with `--step`; threshold unvalidated).
+- `--margin-threshold F` — relative margin for `FLAG` (`audit`/`detect-flip`; default `0.02` = 2%, without changing ranking).
+- `--strict` — promote severe scheme issues (`PASS → WARN`) and exit `1` on majority amplitude-encoded bvecs.
+- `--norm-tolerance F` — unit-norm tolerance for the amplitude-encoding check (default `0.05`).
 
-**Scheme-QC tuning:**
+**Reports & figures:**
 
-- `--tolerance F` — relative tolerance for shell clustering (default `0.05`).
-- `--b0-threshold F` — b-value at/below which a volume counts as a b0 (default `50`).
-- `--shell B` — working shell for the DTI fit (default: auto-selected).
-- `--step VOXELS` — coherence sampling step; flip detection only (default: auto from voxel size).
-- `--margin-threshold F` — relative margin required for a FLAG decision; flip detection only (default `0.02` = 2%).
-- `--strict` — let a *severe* scheme finding promote PASS to WARN, and a majority amplitude-encoded bvec finding become a hard error.
-- `--norm-tolerance F` — per-direction unit-norm tolerance for the amplitude-encoded bvec check (default `0.05`).
+- `--report FILE` — write canonical JSON report (with optional `image`, `checks`, and `signal_bvalue` metadata; write failure exits `1`).
+- `--figures DIR` — write self-contained `report.html` + figure PNGs (lazy-loads `matplotlib`/`jinja2`; rendering errors warn to stderr without changing QC exit codes). Image runs add `glyphs.png` reusing the detection tensor fit.
+- `--glyph-center I,J,K` — 0-based native voxel center for the glyph ROI (`audit`/`detect-flip` with `--figures` + `--dwi`; mutually exclusive with `--glyph-roi`).
+- `--glyph-roi {auto,inferior,both}` — glyph ROI mode: `auto` (central/supratentorial high-FA density), `inferior`, or `both` (also writes and embeds `glyphs_inferior.png`).
 
-**Output:**
+**Authorized repair** (`audit` only; requires `--dwi`, `--out-bvec`, `--out-bval`; incompatible with `--bids`/`--profile`):
 
-- `--report FILE` — write the canonical JSON report.
-- `--figures DIR` — write a self-contained `report.html` plus figure PNGs. Image-based commands also write `glyphs.png`: sagittal, coronal, and axial DTI principal-direction views comparing the input table with GradLint's best candidate, plus anatomical locator views. Titles distinguish an applied correction from a withheld, previewed, dry-run, or unnecessary correction. Rendering uses matplotlib and jinja2, imported **only** when this flag is given; without it, GradLint neither transfers tensor fields to Python nor loads plotting dependencies.
+- `--apply-repair` — authorize writing corrected gradients on `FLAG`.
+- `--force-repair` — also write on thin-margin `WARN` (requires `--apply-repair`; cannot override inconclusive/blocked states).
+- `--out-bvec FILE` / `--out-bval FILE` / `--out-grad FILE` — corrected outputs (require `--apply-repair` or `--dry-run`).
+- `--provenance FILE` — write JSON provenance log (includes geometry/frame metadata).
+- `--dry-run` — preview proposed repair without writing.
+- `--force` — overwrite existing outputs (keeps `.bak` backups).
 
-**Optional repair within `audit`:**
+**`recompute-bval`** (opt-in b-value recovery from single-shell amplitude-encoded bvecs; never run from `audit`):
 
-- `--out-bvec FILE` / `--out-bval FILE` / `--out-grad FILE` — destinations for the corrected gradients.
-- `--provenance FILE` — write a JSON provenance log of the repair.
-- `--dry-run` — report what would change without writing anything.
-- `--force` — allow existing corrected output paths to be overwritten (a `.bak` backup is kept).
-- `--apply-repair` — authorize correction writing.
-- `--force-repair` — also accept a thin-margin WARN; requires `--apply-repair`.
+- `--out-bvec FILE --out-bval FILE` / `--out-grad FILE` — recovered outputs (omitting creates `.recovered` siblings; multi-shell supports `--dry-run` preview only).
+- `--dwi FILE` — optional NIfTI for header-only `FSL ↔ MRtrix .b` frame conversion (validates geometry/handedness without reading voxel data).
+- `--b0-threshold F`, `--provenance FILE`, `--dry-run`, `--force` — b0 cutoff, provenance log, preview, and overwrite with `.bak` backup.
 
-Writing and dry runs require `--dwi`, `--out-bvec`, and `--out-bval`.
-Output/provenance paths require `--apply-repair` or `--dry-run`.
-Repair options cannot be combined with `--bids` or `--profile`.
-Python: `audit(..., apply_repair=True)`.
+**Batch & profiling** (`audit` only):
 
-**Recompute-bval only** (opt-in b-value recovery from amplitude-encoded bvecs; never run from `audit`):
-
-- `--out-bvec FILE` / `--out-bval FILE` / `--out-grad FILE` — destinations for the recovered gradients (unit-normalized bvec + recovered bval). Defaults derive a `.recovered` sibling of the input.
-- `--b0-threshold F` — b-value at/below which a volume counts as a b0 (default `50`).
-- `--provenance FILE` — write a JSON provenance log of the recovery.
-- `--dry-run` — report the recovery (per-shell before/after) without writing anything.
-- `--force` — overwrite the input gradients (a `.bak` backup is kept).
-
-**Batch / profiling** (`audit`):
-
-- `--bids DIR` — discover and audit every `*_dwi` in a BIDS dataset, writing per-run and dataset reports under `derivatives/gradlint/` (both the `.bvec`/`.bval` and HCP `.bvecs`/`.bvals` spellings are recognised, and a grid-matching sibling mask is used automatically).
-- `--profile` — print a per-stage timing breakdown (decompress / convert / fit / coherence); requires `--dwi`.
+- `--bids DIR` — audit all `sub-*/[ses-*/]dwi/*_dwi.nii[.gz]` using [BIDS inheritance](https://bids-specification.readthedocs.io/en/stable/common-principles.html#the-inheritance-principle) (supports `.bvecs`/`.bvals` and auto-matched masks; never writes repairs). Writes per-run reports and `derivatives/gradlint/dataset_summary.json` (partial coverage exits `3`; no evaluated runs exits `1`).
+- `--tsv` — with `--bids`, also export `dataset_summary.tsv` (`n/a` for missing values).
+- `--profile` — print per-stage timings (`decompress`, `convert`, `fit`, `coherence`) and worker count (requires `--dwi`).
 
 **Global:**
 
-- `-h`, `--help` — usage.
-- `-v`, `--version` — package and core version, plus the `libdeflate` build status (`on`/`off`).
-
-Terminal output is coloured on a TTY and plain when piped (honours `NO_COLOR`).
+- `--nthreads N`, `-h`/`--help`, `-v`/`--version` (package/core version and `libdeflate: on|off`). Output is coloured on a TTY and plain when piped (`NO_COLOR`).
 
 ### Python
 
 ```python
+from pathlib import Path
 import gradlint as gg
 
 report = gg.audit("dwi.bvec", "dwi.bval", dwi="dwi.nii.gz")
 print(report.status, report.flip.best.label)
 
-# After checking volume-to-gradient pairing:
+# Authorized repair (after verifying volume-to-gradient pairing):
 fixed = gg.audit(
     "dwi.bvec", "dwi.bval", dwi="dwi.nii.gz", apply_repair=True,
     out_bvec="dwi.fixed.bvec", out_bval="dwi.fixed.bval",
     provenance="provenance.json",
 )
 
-# Render the canonical report to self-contained HTML (figures embedded)
-open("report.html", "w").write(gg.render_html(report))
+# BIDS batch audit (typed BidsSummary) and stage profiling (AuditProfile):
+summary = gg.audit_bids("/data/my_bids", tsv=True)
+report, profile = gg.audit_profiled("dwi.nii.gz", "dwi.bvec", "dwi.bval")
+
+# Render self-contained HTML (figures embedded):
+Path("report.html").write_text(gg.render_html(report), encoding="utf-8")
 ```
 
-The standard report figures can also be rendered from a previously saved
-`--report` JSON, with no recomputation and no re-reading of the DWI:
+`inspect`, `audit`, `audit_profiled`, and `detect_flip` accept `report_path=` for native JSON output and release the Python GIL during native work; `load_report("report.json")` and `gradlint.report.figures.save_figures(report, Path("figures"))` render standard figures without re-reading the DWI (Jinja2/Matplotlib load lazily; `build_figures`, `save_figures`, and `render_html` also accept `glyph_center=`/`glyph_roi=`).
 
-```python
-from pathlib import Path
-
-from gradlint import load_report, render_html
-from gradlint.report.figures import save_figures
-
-report = load_report("report.json")          # written by `gradlint ... --report`
-open("report.html", "w").write(render_html(report))
-save_figures(report, Path("figures"))         # individual PNGs
-```
-
-The tensor glyph figure is intentionally generated only during an image-based
-CLI run with `--figures`: its fitted tensor field is not stored in `report.json`.
-In `glyphs.png`, the first column is the input table before correction, the
-second visualizes GradLint's best candidate, and the third shows the crop
-location in the full anatomical slice. The second-column title states whether
-that candidate was applied, force-applied from WARN, withheld, shown only as a
-FLAG preview, computed during a dry run, or unnecessary on PASS. The HTML report
-uses the same correction status. Both glyph columns use the same voxels and
-background, so differences reflect only the candidate gradient transform.
+**Glyph QC (`glyphs.png`).** Generated only on image-based CLI runs with `--figures` (tensor fields are not stored in `report.json`). Columns show the input table, the best candidate (with explicit applied, force-applied, withheld, preview, dry-run, or PASS status), and anatomical locators on identical voxels and backgrounds, with native-to-nearest-RAS axis mapping, obliquity angle, and per-view glyph counts. Without `--mask`, display uses a square-root Otsu `b0` foreground (`FA ≥ 0.20` visual filter) so deep white matter remains visible alongside T2-bright CSF without altering coherence scoring. Verify curved/oblique tracts rather than purely cardinal tracts (flip-invariant under `v1 ≡ −v1`), and account for single-tensor limits in crossing fibers, lesions, and partial-volume regions.
 
 ### Example notebook
 
@@ -386,7 +319,7 @@ axis flips; they do not establish repair safety for errors outside that model.
 
 ## Development
 
-Requires a Rust toolchain (≥ 1.74), Python (≥ 3.10), and
+Requires a Rust toolchain (≥ 1.88), Python (≥ 3.10), and
 [maturin](https://www.maturin.rs/).
 
 ```bash
